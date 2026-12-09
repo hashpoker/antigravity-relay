@@ -1,0 +1,7 @@
+.DS_Store
+node_modules/
+evidence/
+config/accounts.json
+config/local.json
+config/usage.json
+*.tmp

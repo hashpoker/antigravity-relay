@@ -1,0 +1,52 @@
+{
+  "port": 18081,
+  "host": "127.0.0.1",
+  "apiKeys": [
+    {
+      "key": "k-admin",
+      "name": "admin",
+      "admin": true,
+      "rpm": 0,
+      "concurrent": 0,
+      "dailyTokens": 0
+    },
+    {
+      "key": "k-limited",
+      "name": "limited",
+      "rpm": 1,
+      "concurrent": 0,
+      "dailyTokens": 0
+    }
+  ],
+  "upstream": {
+    "baseUrls": [
+      "http://127.0.0.1:18080"
+    ],
+    "apiVersion": "v1internal",
+    "userAgent": "antigravity/2.8.1 darwin/arm64",
+    "tokenUrl": "http://127.0.0.1:18080/token",
+    "firstByteTimeoutMs": 8000,
+    "idleTimeoutMs": 8000,
+    "totalTimeoutMs": 20000
+  },
+  "cache": {
+    "prefixMessages": 2,
+    "stickyTtlMs": 1800000,
+    "quotaRefreshMs": 0,
+    "modelsRefreshMs": 0
+  },
+  "scheduler": {
+    "maxConcurrencyPerAccount": 2,
+    "serializeSameSession": true,
+    "maxRetries": 3,
+    "baseDelayMs": 30,
+    "maxDelayMs": 120,
+    "cooldownMs": {
+      "429": 200,
+      "403": 500,
+      "401": 200,
+      "5xx": 200,
+      "network": 200
+    }
+  }
+}

@@ -1,0 +1,45 @@
+[
+  {
+    "name": "health endpoint",
+    "request": { "method": "GET", "path": "/health" },
+    "expect": {
+      "status": 200,
+      "maxLatencyMs": 5000,
+      "json": [
+        { "path": "ok", "assert": "equals", "value": true },
+        { "path": "protocol", "assert": "array" }
+      ]
+    }
+  },
+  {
+    "name": "openai model list",
+    "request": { "method": "GET", "path": "/v1/models" },
+    "expect": {
+      "status": 200,
+      "json": [
+        { "path": "data", "assert": "array" },
+        { "path": "object", "assert": "equals", "value": "list" }
+      ]
+    }
+  },
+  {
+    "name": "openai chat completion (structural)",
+    "request": {
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "body": {
+        "model": "gemini-2.5-flash",
+        "messages": [{ "role": "user", "content": "Reply with a short sentence." }]
+      }
+    },
+    "expect": {
+      "status": 200,
+      "maxLatencyMs": 90000,
+      "json": [
+        { "path": "choices.0.message.role", "assert": "equals", "value": "assistant" },
+        { "path": "choices.0.message.content", "assert": "nonempty" },
+        { "path": "usage.total_tokens", "assert": "number" }
+      ]
+    }
+  }
+]

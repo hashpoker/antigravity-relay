@@ -1,0 +1,12 @@
+{
+  "accounts": [
+    {
+      "id": "example-1",
+      "email": "replace-me@gmail.com",
+      "refresh_token": "1//REPLACE_ME",
+      "enabled": true,
+      "weight": 1,
+      "maxConcurrency": 2
+    }
+  ]
+}

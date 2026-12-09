@@ -1,0 +1,16 @@
+{
+  "name": "antigravity-relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-contained Antigravity Cloud Code reverse relay: Gemini / OpenAI / Anthropic frontends, no third-party runtime deps",
+  "engines": { "node": ">=22.6.0" },
+  "scripts": {
+    "start": "node --experimental-strip-types --no-warnings src/server.ts",
+    "unpack": "node --experimental-strip-types --no-warnings tools/unpack.ts",
+    "evidence": "node --experimental-strip-types --no-warnings tools/render.ts",
+    "bench": "node --experimental-strip-types --no-warnings bench/run.ts",
+    "selfcheck": "node --experimental-strip-types --no-warnings tools/selfcheck.ts",
+    "e2e": "node --experimental-strip-types --no-warnings tools/e2e.ts"
+  }
+}

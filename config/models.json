@@ -1,0 +1,30 @@
+{
+  "passthroughUnknown": true,
+  "aliases": {
+    "gpt-4o": "gemini-3-flash",
+    "gpt-4o-mini": "gemini-2.5-flash",
+    "gpt-4.1": "gemini-3.1-pro-high",
+    "gpt-4.1-mini": "gemini-3-flash",
+    "gpt-5": "gemini-3.1-pro-high",
+    "o1": "gemini-3.1-pro-high",
+    "o3": "gemini-3.1-pro-high",
+    "o4-mini": "gemini-3-flash",
+    "claude-3-5-sonnet-latest": "claude-sonnet-4-5",
+    "claude-3-5-sonnet-20241022": "claude-sonnet-4-5",
+    "claude-3-7-sonnet-latest": "claude-sonnet-4-5",
+    "claude-3-7-sonnet-20250219": "claude-sonnet-4-5",
+    "claude-sonnet-4-20250514": "claude-sonnet-4-5",
+    "claude-sonnet-4-6": "claude-sonnet-4-5",
+    "claude-opus-4-6": "claude-opus-4-5-thinking",
+    "claude-opus-4-5-thinking": "claude-opus-4-5-thinking",
+    "claude-sonnet-4-5-thinking": "claude-sonnet-4-5-thinking",
+    "gemini-2.0-flash": "gemini-2.5-flash",
+    "gemini-3-pro-preview": "gemini-3.1-pro-high",
+    "gemini-2.5-pro-preview": "gemini-2.5-pro"
+  },
+  "rules": [
+    { "match": "^gemini-3\\.1-pro-preview.*$", "target": "gemini-3.1-pro-high" },
+    { "match": "^gemini-3-pro-high.*$", "target": "gemini-3.1-pro-high" }
+  ],
+  "thinkingSuffixes": ["-thinking", ":thinking"]
+}

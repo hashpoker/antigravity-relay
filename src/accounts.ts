@@ -1,0 +1,213 @@
+import { readFileSync, writeFileSync, renameSync, existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fetchJson } from './net.ts';
+import { ROOT, log, now } from './util.ts';
+
+export type Account = {
+  id: string;
+  email?: string;
+  refresh_token: string;
+  access_token?: string;
+  expiry?: number;
+  project_id?: string;
+  client_id?: string;
+  client_secret?: string;
+  enabled: boolean;
+  weight: number;
+  maxConcurrency?: number;
+  userAgent?: string;
+  proxy?: string;
+  /** runtime state */
+  inFlight: number;
+  cooldownUntil: number;
+  modelCooldown: Record<string, number>;
+  consecutiveErrors: number;
+  lastUsed: number;
+  quotaRemaining?: number;
+  availableModels?: string[];
+  tier?: string;
+  lastError?: string;
+  refreshing?: Promise<string>;
+};
+
+function normalize(raw: any, index: number, cfg: any): Account {
+  const a: Account = {
+    id: String(raw.id || raw.email || `acct-${index + 1}`),
+    email: raw.email,
+    refresh_token: String(raw.refresh_token || raw.refreshToken || ''),
+    access_token: raw.access_token || raw.accessToken,
+    expiry: raw.expiry || raw.expiry_date || raw.expires_at,
+    project_id: raw.project_id || raw.projectId || raw.project,
+    client_id: raw.client_id || raw.clientId || cfg.upstream.clientId,
+    client_secret: raw.client_secret || raw.clientSecret || cfg.upstream.clientSecret,
+    enabled: raw.enabled !== false,
+    weight: Number(raw.weight ?? 1),
+    maxConcurrency: raw.maxConcurrency ?? raw.max_concurrency,
+    userAgent: raw.userAgent || raw.user_agent || cfg.upstream.userAgent,
+    proxy: raw.proxy || undefined,
+    inFlight: 0,
+    cooldownUntil: 0,
+    modelCooldown: {},
+    consecutiveErrors: 0,
+    lastUsed: 0,
+  };
+  if (!a.refresh_token && !a.access_token) log('warn', `account ${a.id} has no credentials`);
+  return a;
+}
+
+export function loadAccounts(cfg: any): Account[] {
+  let raw: any[] = [];
+  const envJson = process.env.AGY_ACCOUNTS_JSON;
+  if (envJson) {
+    const parsed = JSON.parse(envJson);
+    raw = Array.isArray(parsed) ? parsed : (parsed.accounts || []);
+  } else {
+    const path = resolve(ROOT, cfg.accountsFile || 'config/accounts.json');
+    if (existsSync(path)) {
+      const parsed = JSON.parse(readFileSync(path, 'utf8'));
+      raw = Array.isArray(parsed) ? parsed : (parsed.accounts || []);
+    }
+  }
+  return raw.map((r, i) => normalize(r, i, cfg)).filter((a) => a.refresh_token || a.access_token);
+}
+
+export function persistTokens(cfg: any, accounts: Account[]): void {
+  if (process.env.AGY_PERSIST_TOKENS !== '1') return;
+  const path = resolve(ROOT, cfg.accountsFile || 'config/accounts.json');
+  if (!existsSync(path)) return;
+  const original = JSON.parse(readFileSync(path, 'utf8'));
+  const list: any[] = Array.isArray(original) ? original : (original.accounts || []);
+  for (const a of accounts) {
+    const slot = list.find((x: any) => String(x.id || x.email) === a.id);
+    if (!slot) continue;
+    slot.access_token = a.access_token;
+    slot.expiry = a.expiry;
+    slot.project_id = a.project_id;
+  }
+  const tmp = `${path}.tmp`;
+  writeFileSync(tmp, JSON.stringify(original, null, 2));
+  renameSync(tmp, path);
+}
+
+/** Single-flight OAuth refresh. Never logs token material. */
+export async function ensureAccessToken(a: Account, cfg: any, force = false): Promise<string> {
+  const skew = 90_000;
+  if (!force && a.access_token && (!a.expiry || a.expiry - now() > skew)) return a.access_token;
+  if (a.refreshing) return a.refreshing;
+  a.refreshing = (async () => {
+    if (!a.refresh_token) {
+      if (a.access_token) return a.access_token;
+      throw new Error('account has neither refresh_token nor access_token');
+    }
+    const body = new URLSearchParams({
+      client_id: a.client_id || cfg.upstream.clientId,
+      client_secret: a.client_secret || cfg.upstream.clientSecret,
+      refresh_token: a.refresh_token,
+      grant_type: 'refresh_token',
+    }).toString();
+    const res = await fetchJson(cfg.upstream.tokenUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body,
+      timeoutMs: 30000,
+      proxy: a.proxy,
+    });
+    if (res.status !== 200 || !res.data?.access_token) {
+      const detail = String(res.data?.error_description || res.data?.error || res.raw || '').slice(0, 200);
+      log('error', `token refresh failed for ${a.id}: ${res.status} ${detail}`);
+      const err: any = new Error(`token_refresh_failed: ${res.status} ${detail}`);
+      err.status = res.status;
+      err.kind = res.status === 400 || res.status === 401 ? '401' : '5xx';
+      throw err;
+    }
+    a.access_token = res.data.access_token;
+    a.expiry = now() + Number(res.data.expires_in || 3600) * 1000;
+    if (res.data.refresh_token && res.data.refresh_token !== a.refresh_token) a.refresh_token = res.data.refresh_token;
+    log('debug', `refreshed access token for ${a.id}`);
+    return a.access_token as string;
+  })();
+  try { return await a.refreshing; }
+  finally { a.refreshing = undefined; }
+}
+
+/** Project discovery is cached per account: it is a per-account fingerprint field, not a per-request one. */
+export async function ensureProjectId(a: Account, cfg: any, token: string): Promise<string | undefined> {
+  if (a.project_id) return a.project_id;
+  const base = cfg.upstream.baseUrls[0];
+  try {
+    const res = await fetchJson(`${base}/${cfg.upstream.apiVersion}:loadCodeAssist`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'authorization': `Bearer ${token}`, 'user-agent': a.userAgent || cfg.upstream.userAgent },
+      body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY', ...cfg.upstream.metadata } }),
+      timeoutMs: 30000,
+      proxy: a.proxy,
+    });
+    const project = res.data?.cloudaicompanionProject;
+    if (typeof project === 'string' && project) { a.project_id = project; return project; }
+    const tier = res.data?.allowedTiers?.find?.((t: any) => t.isDefault)?.id;
+    if (tier) a.tier = tier;
+    log('warn', `project discovery returned no id for ${a.id}, continuing without project field`);
+  } catch (e: any) {
+    log('warn', `project discovery failed for ${a.id}: ${e.message}`);
+  }
+  return undefined;
+}
+
+/** Low-frequency metadata refresh; never on the request hot path. */
+export async function refreshMetadata(a: Account, cfg: any, token: string): Promise<void> {
+  const base = cfg.upstream.baseUrls[0];
+  const headers = { 'content-type': 'application/json', 'authorization': `Bearer ${token}`, 'user-agent': a.userAgent || cfg.upstream.userAgent };
+  try {
+    const r = await fetchJson(`${base}/${cfg.upstream.apiVersion}:fetchAvailableModels`, {
+      method: 'POST', headers, body: JSON.stringify(a.project_id ? { project: a.project_id } : {}), timeoutMs: 20000, proxy: a.proxy,
+    });
+    if (r.data?.models && typeof r.data.models === 'object') a.availableModels = Object.keys(r.data.models);
+  } catch { /* metadata is best-effort */ }
+  try {
+    const q = await fetchJson(`${base}/${cfg.upstream.apiVersion}:retrieveUserQuotaSummary`, {
+      method: 'POST', headers, body: JSON.stringify(a.project_id ? { project: a.project_id } : {}), timeoutMs: 20000, proxy: a.proxy,
+    });
+    const pct = extractQuota(q.data);
+    if (pct !== undefined) a.quotaRemaining = pct;
+  } catch { /* quota is best-effort */ }
+}
+
+function extractQuota(data: any): number | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  for (const [key, v] of Object.entries(data)) {
+    if (typeof v === 'number' && v >= 0 && v <= 100 && /remaining|percent|fraction|ratio/i.test(key)) return v;
+    if (v && typeof v === 'object') {
+      const nested = extractQuota(v);
+      if (nested !== undefined) return nested;
+    }
+  }
+  return undefined;
+}
+
+export function coolDown(a: Account, kind: string, cfg: any, model?: string): void {
+  const table = cfg.scheduler?.cooldownMs || {};
+  const ms = Number(table[kind] ?? table['5xx'] ?? 15000);
+  const factor = Math.min(8, 1 + a.consecutiveErrors);
+  const until = now() + Math.round(ms * factor);
+  a.cooldownUntil = Math.max(a.cooldownUntil, until);
+  if (model && (kind === '429' || kind === '403')) a.modelCooldown[model] = until;
+  a.lastError = kind;
+  log('warn', `cooldown ${a.id} kind=${kind} ${Math.round(ms * factor)}ms model=${model || '-'}`);
+}
+
+export function accountSnapshot(accounts: Account[]): any[] {
+  return accounts.map((a) => ({
+    id: a.id,
+    email: a.email ? a.email.replace(/^(.).*(@.*)$/, '$1***$2') : undefined,
+    enabled: a.enabled,
+    inFlight: a.inFlight,
+    cooldownMs: Math.max(0, a.cooldownUntil - now()),
+    quotaRemaining: a.quotaRemaining,
+    tier: a.tier,
+    projectId: a.project_id ? `${String(a.project_id).slice(0, 6)}...` : undefined,
+    consecutiveErrors: a.consecutiveErrors,
+    lastUsed: a.lastUsed ? new Date(a.lastUsed).toISOString() : undefined,
+    lastError: a.lastError,
+    models: a.availableModels?.length,
+  }));
+}

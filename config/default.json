@@ -1,0 +1,57 @@
+{
+  "port": 8080,
+  "host": "127.0.0.1",
+  "apiKeys": [],
+
+  "upstream": {
+    "baseUrls": [
+      "https://daily-cloudcode-pa.googleapis.com",
+      "https://cloudcode-pa.googleapis.com"
+    ],
+    "apiVersion": "v1internal",
+    "userAgent": "antigravity/2.8.1 darwin/arm64",
+    "clientId": "",
+    "clientSecret": "",
+    "tokenUrl": "https://oauth2.googleapis.com/token",
+    "metadata": {
+      "ideType": "ANTIGRAVITY",
+      "platform": "PLATFORM_UNSPECIFIED",
+      "pluginType": "GEMINI"
+    },
+    "firstByteTimeoutMs": 180000,
+    "idleTimeoutMs": 300000,
+    "totalTimeoutMs": 900000
+  },
+
+  "fingerprint": {
+    "stablePerAccount": true,
+    "injectSessionId": true,
+    "reuseRequestIdOnRetry": true,
+    "strictPassthrough": false
+  },
+
+  "cache": {
+    "prefixMessages": 2,
+    "stickyTtlMs": 1800000,
+    "quotaRefreshMs": 300000,
+    "modelsRefreshMs": 3600000
+  },
+
+  "scheduler": {
+    "maxConcurrencyPerAccount": 2,
+    "serializeSameSession": true,
+    "maxRetries": 4,
+    "baseDelayMs": 400,
+    "maxDelayMs": 8000,
+    "cooldownMs": {
+      "429": 60000,
+      "403": 600000,
+      "401": 30000,
+      "5xx": 15000,
+      "network": 10000
+    }
+  },
+
+  "accountsFile": "config/accounts.json",
+  "modelsFile": "config/models.json"
+}
