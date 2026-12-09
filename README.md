@@ -2,43 +2,49 @@
 
 自己实现的 Antigravity Cloud Code 反代网关。零第三方运行时依赖（只用 Node 22 内置的 http/https/crypto/sqlite），TypeScript 由 `--experimental-strip-types` 直接运行，不需要编译。
 
-- 三协议前端：OpenAI `/v1/chat/completions`、Anthropic `/v1/messages`、Gemini 原生 `/v1beta/models/*`，另有 `/raw/:method` 字节级透传
-- 完全透传：不裁剪、不重写、不注入任何请求内容字段（`safetySettings` / `tools` / `generationConfig` / 私有 schema / 未知字段全部保留）
+- 多协议前端：OpenAI `/v1/chat/completions` & `/v1/responses`、Anthropic `/v1/messages`、Gemini 原生 `/v1beta/models/*`，另有 `/raw/:method` 字节级透传
+- 原生透传与严格兼容：Gemini 原生与 `/raw/:method` 零改动透传；OpenAI / Anthropic 端点按 `v1internal` Protobuf schema 干净映射（`parametersJsonSchema`、工具 ID 保持、连续同角色合并、远端图片自动转 `inlineData`）
 - 降封号只作用在**调度层与指纹层**，不动 body 语义
-- 缓存亲和、并发选号、异常换号重试、thinking signature 缓存回放
-- 附带真实 Antigravity 对话的 protobuf 解包器与 AI 完整回复截图
+- 缓存亲和、并发选号、按账号独立代理、异常换号重试、thinking signature 缓存回放、不断流热加载（`POST /reload` / `SIGHUP`）
 
-## 协议依据（不是抄文档，是本机解包出来的）
+## 协议依据与本地解包工具
 
-`evidence/` 里的东西都来自这台机器上 Antigravity 客户端的真实数据，只读采集：
+本仓库默认在 `.gitignore` 中排除了 `evidence/`（不提交本机个人对话与截图），如需在本机复现解包与截图，运行 `npm run unpack` / `npm run evidence` 会自动生成到 `evidence/`：
 
-| 文件 | 内容 |
+| 文件（本地生成） | 内容 |
 |---|---|
 | `evidence/ai-reply.png` | 解包出的 **AI 完整回复截图**（长图，未截断） |
 | `evidence/ai-reply.md` | 同一份回复的纯文本 |
 | `evidence/conversation.json` | protobuf 字段树、step 类型、文本命中路径、会话索引 |
 | `evidence/protocol-fingerprint.json` | 客户端日志里出现过的 `v1internal:*` 端点全集（只有 URL，无 token） |
 
-对话本体在 `~/.gemini/antigravity/conversations/<uuid>.db` 的 `steps.step_payload`，是 protobuf，客户端不提供 `.proto`。`src/protobuf.ts` 直接按 wire format 解码（varint / length-delimited / group / 递归探测嵌套 message），`tools/unpack.ts` 把 AI 侧正文（`f20.f1`）、思考（`f20.f3`）抽出来，`f20.f8` 是重复渲染会去重。用户消息在 `f19.*`，按要求不导出。
+对话本体在 `~/.gemini/antigravity/conversations/<uuid>.db` 的 `steps.step_payload`，是 protobuf，客户端不提供 `.proto`。`src/protobuf.ts` 直接按 wire format 解码（varint / length-delimited / group / 递归探测嵌套 message），`tools/unpack.ts` 把 AI 侧正文（`f20.f1`）、思考（`f20.f3`）抽出来，`f20.f8` 是重复渲染会去重。用户消息在 `f19.*`，不导出。
 
-真实端点确认：`daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent`（主聊天 SSE）、`loadCodeAssist`、`fetchAvailableModels`、`fetchUserInfo`、`retrieveUserQuotaSummary`、`onboardUser` 等。OAuth 走 `oauth2.googleapis.com/token`，`metadata.ideType = ANTIGRAVITY`。这些常量都在 `config/default.json`，可改，不写死在代码里。
+端点与配置：`daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent`（主聊天 SSE）、`loadCodeAssist`、`fetchAvailableModels`、`fetchUserInfo`、`retrieveUserQuotaSummary` 等。OAuth 走 `oauth2.googleapis.com/token`，`metadata.ideType = ANTIGRAVITY`。非敏感默认常量在 `config/default.json`；**OAuth `clientId` / `clientSecret` 不内置在仓库中**，请按下方「运行」章节通过环境变量或本地配置传入。
 
 ## 运行
 
+环境要求：**Node.js >= 22.6**（零第三方依赖，无需 `npm install`）。
+
 ```bash
-# 1. 账号（等提供）
+# 1. 账号（参考 config/accounts.example.json）
 cp config/accounts.example.json config/accounts.json
 # 或用环境变量：AGY_ACCOUNTS_JSON='[{"id":"a1","refresh_token":"1//..."}]'
 
-# 2. 出口代理（本机 Google 域名需要）。程序会自动探测可用代理，
-#    也可用 AGY_UPSTREAM_PROXY 显式指定；apiKeys 建议生产环境配置
+# 2. OAuth Client（若通过 refresh_token 刷新 token，必须提供；直接传 access_token 则可省略）
+#    可通过环境变量传入，或写在 config/local.json 的 upstream / 单账号字段 client_id & client_secret
+export AGY_CLIENT_ID='...'
+export AGY_CLIENT_SECRET='...'
+
+# 3. 出口代理（如需代理访问 Google 域名）。程序会自动探测常见本地代理端口，
+#    也可用 AGY_UPSTREAM_PROXY 显式指定（设为 direct/none 强制直连），或按账号配 proxy 字段
 export AGY_UPSTREAM_PROXY=http://127.0.0.1:7897
 
-# 3. 启动
+# 4. 启动（默认监听 http://127.0.0.1:8080）
 npm start
 ```
 
-账号字段：`id / email / refresh_token`，可选 `access_token / expiry / project_id / client_id / client_secret / userAgent / weight / maxConcurrency / enabled`。`project_id` 不填会自动用 `loadCodeAssist` 发现并缓存；`AGY_PERSIST_TOKENS=1` 才回写文件，默认不碰你的账号文件。
+账号字段：`id / email / refresh_token`，可选 `access_token / expiry / project_id / client_id / client_secret / proxy / userAgent / weight / maxConcurrency / enabled`。`project_id` 不填会自动用 `loadCodeAssist` 发现并缓存；`AGY_PERSIST_TOKENS=1` 才回写文件，默认不碰你的账号文件。
 
 ### 中转站模式：多用户 key
 
@@ -47,17 +53,18 @@ npm start
 ```json
 {
   "apiKeys": [
+    { "key": "sk-admin", "name": "admin", "admin": true },
     { "key": "sk-user-a", "name": "alice", "rpm": 60, "concurrent": 2, "dailyTokens": 2000000 },
     { "key": "sk-user-b", "name": "bob", "rpm": 20 }
   ]
 }
 ```
 
-字段：`key`（必填）、`name`（用于 `/metrics` 显示）、`enabled`（默认 true）、`rpm`（每分钟请求数，0 = 不限）、`concurrent`（并发数，0 = 不限）、`dailyTokens`（每天 UTC 零点重置的 token 总量，0 = 不限）。字符串形式的旧配置（`"apiKeys": ["sk-legacy"]`）继续有效。
+字段：`key`（必填）、`name`（用于 `/metrics` 显示）、`enabled`（默认 true）、`admin`（默认 false，仅管理员 key 可访问 `/metrics`、`/accounts`、`/affinity`、`/keys`、`POST /reload`；本机未配 `apiKeys` 的匿名模式默认具备管理权限）、`rpm`（每分钟请求数，0 = 不限）、`concurrent`（并发数，0 = 不限）、`dailyTokens`（每天 UTC 零点重置的 token 总量，0 = 不限）。字符串形式的旧配置（`"apiKeys": ["sk-legacy"]`）继续有效（默认非 admin）。超限返回 `429` 并带 `Retry-After` 头。
 
-用量落在 `config/usage.json`（可用 `usageFile` 或 `AGY_USAGE_FILE` 改路径），按 key 的 SHA-256 前 16 位存储，不保存明文 key。`/metrics` 返回每个 key 的累计 token、今日 token、请求数和在途并发；`/keys` 端点单独返回 key 列表。两者都需要通过鉴权（带任意有效 key）。
+用量异步落盘到 `config/usage.json`（可用 `usageFile` 或 `AGY_USAGE_FILE` 改路径），按 key 的 SHA-256 前 16 位存储，不保存明文 key。
 
-**安全**：`apiKeys` 为空且 `host` 不是回环地址时，服务拒绝启动，避免把无鉴权代理暴露到公网。
+**安全**：`apiKeys` 为空且 `host` 不是回环地址时，服务在绑定端口前拒绝启动，避免把无鉴权代理暴露到公网。
 
 注意：`dailyTokens` 是「事后计数」，高并发瞬间可能略超额度；按 token 预扣费需要令牌桶，当前未实现。
 
@@ -65,21 +72,24 @@ npm start
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/v1/chat/completions` | OpenAI，流式/非流式、tools、reasoning、多模态 |
+| POST | `/v1/chat/completions` | OpenAI Chat，流式/非流式、tools、reasoning、多模态 |
+| POST | `/v1/responses` | OpenAI Responses API，流式/非流式、tools、reasoning |
 | GET | `/v1/models` | OpenAI 模型列表 |
-| POST | `/v1/messages` | Anthropic，含 thinking / tool_use / signature |
+| POST | `/v1/messages` | Anthropic Messages，含 thinking / tool_use / signature |
 | POST | `/v1/messages/count_tokens` | token 估算 |
 | POST | `/v1beta/models/{m}:generateContent` | Gemini 原生，**请求体零改动** |
 | POST | `/v1beta/models/{m}:streamGenerateContent` | Gemini 原生流式 |
 | POST | `/v1beta/models/{m}:countTokens` | token 估算 |
 | POST | `/raw/{method}` | 完整 Cloud Code envelope 原样转发，可指定任意 `v1internal` 方法 |
-| GET | `/health` `/metrics` `/accounts` `/affinity` | 状态、缓存命中率、账号冷却、选号排序 |
+| GET | `/health` | 健康检查（免鉴权） |
+| GET | `/metrics` `/accounts` `/affinity` `/keys` | 状态、缓存命中率、账号冷却、选号排序、key 用量（需 `admin: true`） |
+| POST | `/reload` | 原地热加载账号与 key，不断开在途流（需 `admin: true`，也支持 `SIGHUP`） |
 
-## 完全透传的边界
+## 透传边界
 
 - **Gemini 原生端点**：客户端 body 直接作为 `envelope.request`，对象引用都不换，字段一个不删。`selfcheck` 与 `e2e` 都验证了 `maxOutputTokens`、`safetySettings`、`parametersJsonSchema.$schema`、自定义字段原样到达上游。
 - **`/raw/:method`**：调用方自己给整个 envelope，网关只补认证与稳定指纹，不改 body。
-- **OpenAI / Claude**：协议不同必须做语义映射。所有已识别字段都映射；未识别字段不丢弃 —— 顶层进 `request.xRelayPassthrough`，消息/工具/生成配置的额外字段原样保留在对应对象上。不注入 system prompt，不清洗 schema，不裁剪 tools。
+- **OpenAI / Claude**：按 Google `v1internal` 严格 Protobuf schema 做语义映射：工具 schema 映射为 `parametersJsonSchema`，保留 `functionCall.id`/`functionResponse.id`、合并连续同角色/多工具返回、不注入上游不识别的私有字段（避免 400），也不注入 system prompt 或裁剪 tools。
 
 ## 降封号：只改调度，不改内容
 
@@ -109,8 +119,8 @@ AGY_BENCH_BASE=http://127.0.0.1:8080 npm run bench
 ## 验证
 
 ```bash
-npm run selfcheck   # 53/53：协议字段、透传、指纹稳定性、调度、protobuf
-npm run e2e         # 20/20：本地 mock 上游，三协议 + 流式 + 换号 + 粘性
+npm run selfcheck   # 59/59：协议字段、透传、指纹稳定性、调度、protobuf
+npm run e2e         # 34/34：本地 mock 上游，三协议 + /v1/responses + 流式 + 换号 + 鉴权/热加载
 npm run unpack      # 解包真实对话（--id / --db / --all）
 npm run evidence    # 生成完整回复截图（Chrome headless，按实测页高截取）
 ```
