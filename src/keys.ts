@@ -83,7 +83,11 @@ export class KeyStore {
   authenticate(req: any): ApiKey | null {
     if (!this.keys.length) return ANONYMOUS;
     const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-    const supplied = auth || String(req.headers['x-api-key'] || req.headers['x-goog-api-key'] || '');
+    let queryKey = '';
+    if (!auth && !req.headers['x-api-key'] && !req.headers['x-goog-api-key'] && req.url?.includes('key=')) {
+      try { queryKey = new URL(req.url, 'http://localhost').searchParams.get('key') || ''; } catch { /* ignore malformed url */ }
+    }
+    const supplied = auth || String(req.headers['x-api-key'] || req.headers['x-goog-api-key'] || queryKey || '');
     if (!supplied) return null;
     return this.keys.find((k) => k.key === supplied) || null;
   }

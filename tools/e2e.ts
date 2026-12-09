@@ -206,6 +206,10 @@ async function main(): Promise<void> {
     const gem = await post('/v1beta/models/gemini-2.5-pro:generateContent', gemBody);
     const gemJson = parseJson(gem.text);
     ok('gemini native response', gem.status === 200 && gemJson?.candidates?.[0]?.content?.parts?.[0]?.text === 'MOCK-OK');
+    const gemQueryAuth = await fetch(`${BASE}/v1beta/models/gemini-2.5-pro:generateContent?key=k-admin`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'qauth' }] }] }),
+    });
+    ok('gemini ?key= query auth accepted', gemQueryAuth.status === 200);
     const upstreamReq = seen[0]?.body?.request;
     ok('native request byte-equivalent (no stripping)',
       upstreamReq?.generationConfig?.maxOutputTokens === 777
