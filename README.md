@@ -62,11 +62,38 @@ npm start
 
 字段：`key`（必填）、`name`（用于 `/metrics` 显示）、`enabled`（默认 true）、`admin`（默认 false，仅管理员 key 可访问 `/metrics`、`/accounts`、`/affinity`、`/keys`、`POST /reload`；本机未配 `apiKeys` 的匿名模式默认具备管理权限）、`rpm`（每分钟请求数，0 = 不限）、`concurrent`（并发数，0 = 不限）、`dailyTokens`（每天 UTC 零点重置的 token 总量，0 = 不限）。字符串形式的旧配置（`"apiKeys": ["sk-legacy"]`）继续有效（默认非 admin）。超限返回 `429` 并带 `Retry-After` 头。
 
-用量异步落盘到 `config/usage.json`（可用 `usageFile` 或 `AGY_USAGE_FILE` 改路径），按 key 的 SHA-256 前 16 位存储，不保存明文 key。
+用量异步落盘到 `config/usage.json`（可用 `usageFile` 或 `AGY_USAGE_FILE` 改路径），按 key 的 SHA-256 前 16 位存储，不保存明文 key；鉴权同时支持 `Authorization: Bearer`、`x-api-key`、`x-goog-api-key` 以及 Gemini `?key=` 查询参数。
+
+账号运行期非敏感状态（`project_id` 与未过期的账号/模型冷却时间，不含 token）异步落盘到 `config/runtime-state.json`（可用 `stateFile` 或 `AGY_STATE_FILE` 改路径），重启或热加载时自动恢复。
 
 **安全**：`apiKeys` 为空且 `host` 不是回环地址时，服务在绑定端口前拒绝启动，避免把无鉴权代理暴露到公网。
 
 注意：`dailyTokens` 是「事后计数」，高并发瞬间可能略超额度；按 token 预扣费需要令牌桶，当前未实现。
+
+### 公网部署与反代（HTTPS / SSE）
+
+服务本身仅建议监听 `127.0.0.1:8080`（纯内网 HTTP），公网 HTTPS/TLS 1.3/HTTP2 交给前置反代，并**关闭响应缓冲**以保证 SSE 实时输出：
+
+- **Caddy（自动 HTTPS）**：
+  ```caddy
+  relay.example.com {
+    reverse_proxy 127.0.0.1:8080 {
+      flush_interval -1
+    }
+  }
+  ```
+- **Nginx**：
+  ```nginx
+  location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 600s;
+  }
+  ```
+- **出站代理**：多账号建议按账号配置独立 `proxy`（`http://user:pass@ip:port`），连接层已做 HTTP/1.1 `keepAlive` 复用与流式 `drain` 背压。
 
 ## 端点
 
@@ -119,8 +146,8 @@ AGY_BENCH_BASE=http://127.0.0.1:8080 npm run bench
 ## 验证
 
 ```bash
-npm run selfcheck   # 59/59：协议字段、透传、指纹稳定性、调度、protobuf
-npm run e2e         # 34/34：本地 mock 上游，三协议 + /v1/responses + 流式 + 换号 + 鉴权/热加载
+npm run selfcheck   # 60/60：协议字段、透传、指纹稳定性、调度、持久化、protobuf
+npm run e2e         # 35/35：本地 mock 上游，三协议 + /v1/responses + 流式 + 换号 + 鉴权/热加载
 npm run unpack      # 解包真实对话（--id / --db / --all）
 npm run evidence    # 生成完整回复截图（Chrome headless，按实测页高截取）
 ```
