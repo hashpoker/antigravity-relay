@@ -31,6 +31,7 @@ export function loadConfig(): Json {
   if (process.env.AGY_HOST) merged.host = process.env.AGY_HOST;
   if (process.env.AGY_API_KEYS) merged.apiKeys = process.env.AGY_API_KEYS.split(',').filter(Boolean);
   if (process.env.AGY_USAGE_FILE) merged.usageFile = process.env.AGY_USAGE_FILE;
+  if (process.env.AGY_STATE_FILE) merged.stateFile = process.env.AGY_STATE_FILE;
   if (process.env.AGY_CLIENT_ID) merged.upstream = { ...merged.upstream, clientId: process.env.AGY_CLIENT_ID };
   if (process.env.AGY_CLIENT_SECRET) merged.upstream = { ...merged.upstream, clientSecret: process.env.AGY_CLIENT_SECRET };
   return merged;

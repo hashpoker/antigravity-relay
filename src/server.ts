@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { loadConfig, loadJson, readBody, sendJson, log, deterministicId, HttpError, stableStringify, now } from './util.ts';
-import { loadAccounts, accountSnapshot } from './accounts.ts';
+import { loadAccounts, accountSnapshot, loadRuntimeState, flushRuntimeState } from './accounts.ts';
 import { Scheduler } from './selector.ts';
 import { ModelRouter } from './models.ts';
 import { Dispatcher } from './dispatch.ts';
@@ -13,6 +13,7 @@ import { KeyStore } from './keys.ts';
 
 const cfg = loadConfig();
 let accounts = loadAccounts(cfg);
+loadRuntimeState(cfg, accounts);
 const scheduler = new Scheduler(accounts, cfg);
 const router = new ModelRouter(cfg);
 const dispatcher = new Dispatcher(accounts, scheduler, cfg, now(), (ids) => router.addDiscovered(ids));
@@ -21,6 +22,7 @@ const keystore = new KeyStore(cfg);
 function reloadAll(): { accounts: number; keys: number } {
   const nextCfg = loadConfig();
   const nextAccounts = dispatcher.reloadAccounts(loadAccounts(nextCfg));
+  loadRuntimeState(nextCfg, nextAccounts);
   accounts = nextAccounts;
   const keyCount = keystore.reload(nextCfg);
   log('info', `reloaded config: accounts=${accounts.length} keys=${keyCount}`);
@@ -286,5 +288,5 @@ server.listen(cfg.port, cfg.host, () => {
 });
 
 process.on('SIGHUP', () => { try { reloadAll(); } catch (e: any) { log('error', `SIGHUP reload failed: ${e.message}`); } });
-process.on('SIGINT', () => { keystore.flush(); server.close(() => process.exit(0)); });
-process.on('SIGTERM', () => { keystore.flush(); server.close(() => process.exit(0)); });
+process.on('SIGINT', () => { keystore.flush(); flushRuntimeState(cfg, accounts); server.close(() => process.exit(0)); });
+process.on('SIGTERM', () => { keystore.flush(); flushRuntimeState(cfg, accounts); server.close(() => process.exit(0)); });

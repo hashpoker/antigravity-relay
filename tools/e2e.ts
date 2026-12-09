@@ -118,6 +118,7 @@ async function waitReady(): Promise<boolean> {
 async function main(): Promise<void> {
   const { writeFileSync } = await import('node:fs');
   writeFileSync('/tmp/agy-e2e-usage.json', '{}');
+  writeFileSync('/tmp/agy-e2e-state.json', '{}');
   await new Promise<void>((r) => mock.listen(MOCK_PORT, '127.0.0.1', r));
   const child: ChildProcess = spawn(process.execPath, [
     '--experimental-strip-types', '--no-warnings', resolve(ROOT, 'src/server.ts'),
@@ -132,6 +133,7 @@ async function main(): Promise<void> {
       ]),
       AGY_UPSTREAM_PROXY: '',
       AGY_USAGE_FILE: '/tmp/agy-e2e-usage.json',
+      AGY_STATE_FILE: '/tmp/agy-e2e-state.json',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

@@ -1,5 +1,5 @@
 import type { ServerResponse } from 'node:http';
-import { ensureAccessToken, ensureProjectId, refreshMetadata, coolDown, persistTokens } from './accounts.ts';
+import { ensureAccessToken, ensureProjectId, refreshMetadata, coolDown, persistTokens, scheduleStateSave } from './accounts.ts';
 import type { Account } from './accounts.ts';
 import { Scheduler } from './selector.ts';
 import {
@@ -149,7 +149,9 @@ export class Dispatcher {
 
       try {
         let token = await ensureAccessToken(account, this.cfg, false);
+        const hadProject = !!account.project_id;
         await ensureProjectId(account, this.cfg, token);
+        if (!hadProject && account.project_id) scheduleStateSave(this.cfg, this.accounts);
 
         let response = await callUpstream({
           account, cfg: this.cfg, token, model, request, sessionKey, prefixKey, requestId,
@@ -193,7 +195,16 @@ export class Dispatcher {
             if (frontend.stream) frontend.begin(res);
             streamStarted = true;
           }
-          if (frontend.stream) frontend.emit(res, chunk);
+          if (frontend.stream) {
+            frontend.emit(res, chunk);
+            if (res.writableNeedDrain && !res.writableEnded && !res.destroyed) {
+              await new Promise<void>((resolve) => {
+                const done = () => { res.off('drain', done); res.off('close', done); resolve(); };
+                res.once('drain', done);
+                res.once('close', done);
+              });
+            }
+          }
         }
 
         if (requestUsage.prompt || requestUsage.cached) {
@@ -239,6 +250,7 @@ export class Dispatcher {
     this.scheduler.noteFailure(account);
     coolDown(account, kind, this.cfg, model);
     if (retryAfterMs) account.cooldownUntil = Math.max(account.cooldownUntil, now() + retryAfterMs);
+    scheduleStateSave(this.cfg, this.accounts);
   }
 
   metrics(): any {

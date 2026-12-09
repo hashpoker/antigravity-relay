@@ -1,5 +1,6 @@
-import { readFileSync, writeFileSync, renameSync, existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync } from 'node:fs';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
 import { fetchJson } from './net.ts';
 import { ROOT, log, now } from './util.ts';
 
@@ -69,6 +70,95 @@ export function loadAccounts(cfg: any): Account[] {
     }
   }
   return raw.map((r, i) => normalize(r, i, cfg)).filter((a) => a.refresh_token || a.access_token);
+}
+
+function statePath(cfg: any): string {
+  return resolve(ROOT, cfg.stateFile || 'config/runtime-state.json');
+}
+
+/** Restore non-secret runtime state (project_id + active cooldowns) across restarts. */
+export function loadRuntimeState(cfg: any, accounts: Account[]): void {
+  const path = statePath(cfg);
+  if (!existsSync(path)) return;
+  try {
+    const doc = JSON.parse(readFileSync(path, 'utf8'));
+    const t = now();
+    for (const a of accounts) {
+      const saved = doc?.[a.id];
+      if (!saved || typeof saved !== 'object') continue;
+      if (!a.project_id && typeof saved.project_id === 'string' && saved.project_id) a.project_id = saved.project_id;
+      if (Number(saved.cooldownUntil) > t) a.cooldownUntil = Math.max(a.cooldownUntil, Number(saved.cooldownUntil));
+      if (saved.modelCooldown && typeof saved.modelCooldown === 'object') {
+        for (const [m, until] of Object.entries(saved.modelCooldown)) {
+          if (Number(until) > t) a.modelCooldown[m] = Math.max(a.modelCooldown[m] || 0, Number(until));
+        }
+      }
+    }
+  } catch (e: any) {
+    log('warn', `runtime state unreadable, starting fresh: ${e.message}`);
+  }
+}
+
+let stateTimer: NodeJS.Timeout | undefined;
+let stateSaving = false;
+let stateDirty = false;
+let lastStateTarget: { cfg: any; accounts: Account[] } | undefined;
+
+function serializeState(accounts: Account[]): string {
+  const t = now();
+  const out: Record<string, any> = {};
+  for (const a of accounts) {
+    const activeModels: Record<string, number> = {};
+    for (const [m, until] of Object.entries(a.modelCooldown || {})) {
+      if (until > t) activeModels[m] = until;
+    }
+    if (a.project_id || a.cooldownUntil > t || Object.keys(activeModels).length) {
+      out[a.id] = {
+        ...(a.project_id ? { project_id: a.project_id } : {}),
+        ...(a.cooldownUntil > t ? { cooldownUntil: a.cooldownUntil } : {}),
+        ...(Object.keys(activeModels).length ? { modelCooldown: activeModels } : {}),
+      };
+    }
+  }
+  return JSON.stringify(out, null, 2);
+}
+
+export function scheduleStateSave(cfg: any, accounts: Account[]): void {
+  lastStateTarget = { cfg, accounts };
+  stateDirty = true;
+  if (stateTimer) return;
+  stateTimer = setTimeout(() => { stateTimer = undefined; void saveStateAsync(); }, 1000);
+  stateTimer.unref?.();
+}
+
+async function saveStateAsync(): Promise<void> {
+  if (stateSaving || !lastStateTarget) return;
+  stateSaving = true;
+  try {
+    while (stateDirty && lastStateTarget) {
+      stateDirty = false;
+      const { cfg, accounts } = lastStateTarget;
+      const path = statePath(cfg);
+      const tmp = `${path}.tmp`;
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(tmp, serializeState(accounts));
+      await rename(tmp, path);
+    }
+  } catch (e: any) {
+    log('warn', `async runtime state save failed: ${e.message}`);
+  } finally {
+    stateSaving = false;
+  }
+}
+
+export function flushRuntimeState(cfg: any, accounts: Account[]): void {
+  if (stateTimer) { clearTimeout(stateTimer); stateTimer = undefined; }
+  stateDirty = false;
+  const path = statePath(cfg);
+  const tmp = `${path}.tmp`;
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(tmp, serializeState(accounts));
+  renameSync(tmp, path);
 }
 
 export function persistTokens(cfg: any, accounts: Account[]): void {

@@ -7,7 +7,7 @@ import { geminiRequest, geminiNonStream } from '../src/protocol/gemini.ts';
 import { buildEnvelope, computePrefixKey, computeSessionKey, computeRequestId, classify } from '../src/upstream.ts';
 import { Scheduler } from '../src/selector.ts';
 import { decodeProto, collectText } from '../src/protobuf.ts';
-import type { Account } from '../src/accounts.ts';
+import { loadRuntimeState, flushRuntimeState, type Account } from '../src/accounts.ts';
 import { now } from '../src/util.ts';
 
 let pass = 0, fail = 0;
@@ -190,6 +190,20 @@ console.log('\n[8] Protobuf wire decoder');
   ok('string decoded', (f[1] as any).text === 'ok');
   ok('nested message decoded', Array.isArray((f[2] as any).nested) && (f[2] as any).nested[0].value === 7n);
   ok('collectText paths', collectText(f).some((h) => h.path === '2' && h.text === 'ok'));
+}
+
+console.log('\n[9] Runtime state persistence');
+{
+  const stateCfg = { stateFile: '/tmp/agy-selfcheck-state.json' };
+  const a = acct('p1');
+  a.project_id = 'proj-persisted';
+  a.cooldownUntil = now() + 60_000;
+  a.modelCooldown = { 'gemini-3-flash': now() + 60_000, 'expired-m': now() - 1000 };
+  flushRuntimeState(stateCfg, [a]);
+  const b = acct('p1');
+  b.project_id = undefined;
+  loadRuntimeState(stateCfg, [b]);
+  ok('restores project_id + active cooldowns and skips expired', b.project_id === 'proj-persisted' && b.cooldownUntil > now() && b.modelCooldown['gemini-3-flash'] > now() && !b.modelCooldown['expired-m']);
 }
 
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
