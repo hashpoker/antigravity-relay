@@ -49,11 +49,11 @@ npm start
 
 ### 手动配置账号（可选，不跑 `npm run login`）
 
-`npm start` 不依赖取号工具，只要账号来源里有账号就能启动。加载优先级：`AGY_ACCOUNTS_JSON` > `cfg.accountsFile`（默认 `config/accounts.json`，可在 `config/local.json` 里改路径）；文件内容支持纯数组或 `{"accounts":[...]}` 两种形式。
+`npm start` 不依赖取号工具，只要账号来源里有账号就能启动。加载优先级：`AGY_ACCOUNTS_JSON` > `cfg.accountsFile`（默认 `config/accounts.json`）+ `cfg.accountsDir`（默认 `config/accounts/*.json`，支持单账号单文件，按 `id` 去重、坏文件自动跳过）；文件内容支持单对象、纯数组或 `{"accounts":[...]}` 形式。
 
 - 只填 `access_token` 也能用（会过期），此时**不需要** `refresh_token`，也不需要 OAuth client 凭据。
 - 用 `refresh_token` 时必须提供 client 凭据，三处任选：单账号的 `client_id` / `client_secret`、`config/local.json` 的 `upstream.clientId` / `clientSecret`、或环境变量 `AGY_CLIENT_ID` / `AGY_CLIENT_SECRET`。
-- `config/accounts.json` 被 `.gitignore` 排除，不会误提交凭据。
+- `config/accounts.json` 与 `config/accounts/` 均被 `.gitignore` 排除，不会误提交凭据；修改上述文件或 `config/models.json`、`config/local.json` 时默认 500ms 防抖自动热加载（设 `AGY_NO_WATCH=1` 可关闭）。
 
 `npm run login` 会一并写入首次换到的 `access_token` / `expiry` 和该账号的 `client_id` / `client_secret`，首个请求无需立刻再刷 token；重复运行按 email / refresh_token 去重更新，不覆盖其它账号。输出文件 mode 0600、`config/accounts.json` 已被 `.gitignore` 排除，全程不打印 code / token / secret，邮箱脱敏显示。
 
@@ -121,7 +121,7 @@ npm start
 | POST | `/raw/{method}` | 完整 Cloud Code envelope 原样转发，可指定任意 `v1internal` 方法 |
 | GET | `/health` | 健康检查（免鉴权） |
 | GET | `/metrics` `/accounts` `/affinity` `/keys` | 状态、缓存命中率、账号冷却、选号排序、key 用量（需 `admin: true`） |
-| POST | `/reload` | 原地热加载账号与 key，不断开在途流（需 `admin: true`，也支持 `SIGHUP`） |
+| POST | `/reload` | 原地热加载账号、模型映射与 key，不断开在途流（需 `admin: true`，也支持 `SIGHUP` 与文件变更自动热加载） |
 
 ## 透传边界
 
@@ -134,13 +134,13 @@ npm start
 1. **指纹稳定**：每个账号固定 `User-Agent` / client metadata / `projectId`；`loadCodeAssist`、`fetchAvailableModels`、配额查询全部缓存，低频调用；不随机化任何请求字段，不伪装多个客户端。
 2. **字节稳定**：`JSON.stringify` 保序；`requestId` 由会话 + 请求内容哈希推导，重试复用同一个；`sessionId` 由会话 key 推导。上游看到的重试请求与首次请求**字节完全一致**（e2e 有断言）。
 3. **缓存命中率**：会话 key = 模型 + systemInstruction + 前 N 条 contents 的稳定哈希；同一会话用 rendezvous hashing 固定到同一账号，前缀最近命中的账号加权；同一会话的请求串行化，避免并发把前缀打散。`/metrics` 同时给出粘性命中数与上游真实 `cachedContentTokenCount / promptTokenCount` 命中率。
-4. **并发选号**：按「会话亲和 > 前缀局部性 > 当前 inFlight / 上限 > 剩余配额 > 历史错误」打分；每账号有并发上限、按模型冷却、熔断；不同会话自然分散到不同号。
-5. **异常换号重试**：429/配额、401、403、5xx、网络/超时分类处理并冷却对应账号，指数退避 + jitter，尊重 `Retry-After`；401 先强制刷新 token 再换号，连续 3 次 `invalid_grant` 自动标记 `refreshRevoked`（`/accounts` 可见，调度直接跳过，换新 `refresh_token` 后 `POST /reload` 自动解除）；4xx 客户端错误不重试也不冷却账号。**首块屏障**：收到第一个有效 chunk 之前不向客户端写任何字节，所以首块前失败可无损换号；一旦已输出则不重放，避免重复内容/重复计费。
+4. **并发选号**：按「会话亲和 > 前缀局部性 > 当前 inFlight / 上限 > 剩余配额 > 历史错误」打分；每账号有并发上限、配额保护底线（剩余配额 ≤ 5% 时常规选号避开，全池紧张才兜底）、按模型冷却、熔断；不同会话自然分散到不同号。响应头附带 `x-mapped-model` 方便排障。
+5. **异常换号重试**：`429` 按原因细分处理——`QUOTA_EXHAUSTED` 给该模型打长冷却（15 分钟或按 `retryDelay`）、`MODEL_CAPACITY_EXHAUSTED` 给该模型打 8 秒短冷却且不扣账号错误数、`RATE_LIMIT_EXCEEDED` 走常规退避，同一 `(账号, 模型, 错误)` 3 秒内并发失败自动去重；401 先强制刷新 token 再换号，连续 3 次 `invalid_grant` 自动标记 `refreshRevoked`（`/accounts` 可见，调度直接跳过，换新 `refresh_token` 后重载自动解除）；4xx 客户端错误不重试也不冷却账号。**首块屏障**：收到第一个有效 chunk 之前不向客户端写任何字节，所以首块前失败可无损换号；一旦已输出则不重放，避免重复内容/重复计费。
 6. **Claude Code 兼容**：thinking signature 与 `thoughtSignature` 双向搬运 + LRU 缓存回放，历史里缺 signature 的 `tool_use` 也能补上。
 
 ## 模型映射
 
-`config/models.json`：`aliases`（精确别名）、`rules`（正则）、`passthroughUnknown`（未知模型原样放行）、`thinkingSuffixes`。`fetchAvailableModels` 发现的模型会并入 `/v1/models`。映射只改模型名，不改请求内容。
+`config/models.json`：`aliases`（精确别名）、`rules`（正则）、`fallbacks`（可选模型降级链，默认空；仅主模型全号耗尽且未输出时按序切换）、`passthroughUnknown`（未知模型原样放行）、`thinkingSuffixes`。`fetchAvailableModels` 发现的模型会并入 `/v1/models`。映射只改模型名，不改请求内容。
 
 ## Benchmark（黑盒）
 
@@ -157,8 +157,8 @@ AGY_BENCH_BASE=http://127.0.0.1:8080 npm run bench
 ## 验证
 
 ```bash
-npm run selfcheck          # 64/64：协议字段、透传、指纹稳定性、调度、持久化、熔断、protobuf
-npm run e2e                # 35/35：本地 mock 上游，三协议 + /v1/responses + 流式 + 换号 + 鉴权/热加载
+npm run selfcheck          # 72/72：协议字段、透传、指纹稳定性、调度、持久化、熔断、多文件账号、降级链、protobuf
+npm run e2e                # 36/36：本地 mock 上游，三协议 + /v1/responses + 流式 + 换号 + 鉴权/热加载/响应头
 npm run login -- --check   # 取号工具离线自检：跨平台凭据发现、回调端口兜底、路径/忽略规则
 npm run unpack             # 解包真实对话（--id / --db / --all）
 npm run evidence           # 生成完整回复截图（Chrome headless，按实测页高截取）
