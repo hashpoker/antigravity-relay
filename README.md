@@ -116,7 +116,7 @@ npm start
 
 - **Gemini 原生端点**：客户端 body 直接作为 `envelope.request`，对象引用都不换，字段一个不删。`selfcheck` 与 `e2e` 都验证了 `maxOutputTokens`、`safetySettings`、`parametersJsonSchema.$schema`、自定义字段原样到达上游。
 - **`/raw/:method`**：调用方自己给整个 envelope，网关只补认证与稳定指纹，不改 body。
-- **OpenAI / Claude**：按 Google `v1internal` 严格 Protobuf schema 做语义映射：工具 schema 映射为 `parametersJsonSchema`，保留 `functionCall.id`/`functionResponse.id`、合并连续同角色/多工具返回、不注入上游不识别的私有字段（避免 400），也不注入 system prompt 或裁剪 tools。
+- **OpenAI / Claude**：按 Google `v1internal` 严格 Protobuf schema 做语义映射：工具 schema 映射为 `parametersJsonSchema`，保留 `functionCall.id`/`functionResponse.id`、合并连续同角色/多工具返回、公网图片并行拉取并做 10 分钟 / 64 MiB 缓存转 `inlineData`、Claude 开启 thinking 时自动过滤不兼容的采样参数（`temperature` / `top_k` / `top_p < 0.95`），不注入上游不识别的私有字段（避免 400），也不注入 system prompt 或裁剪 tools。
 
 ## 降封号：只改调度，不改内容
 
@@ -124,7 +124,7 @@ npm start
 2. **字节稳定**：`JSON.stringify` 保序；`requestId` 由会话 + 请求内容哈希推导，重试复用同一个；`sessionId` 由会话 key 推导。上游看到的重试请求与首次请求**字节完全一致**（e2e 有断言）。
 3. **缓存命中率**：会话 key = 模型 + systemInstruction + 前 N 条 contents 的稳定哈希；同一会话用 rendezvous hashing 固定到同一账号，前缀最近命中的账号加权；同一会话的请求串行化，避免并发把前缀打散。`/metrics` 同时给出粘性命中数与上游真实 `cachedContentTokenCount / promptTokenCount` 命中率。
 4. **并发选号**：按「会话亲和 > 前缀局部性 > 当前 inFlight / 上限 > 剩余配额 > 历史错误」打分；每账号有并发上限、按模型冷却、熔断；不同会话自然分散到不同号。
-5. **异常换号重试**：429/配额、401、403、5xx、网络/超时分类处理并冷却对应账号，指数退避 + jitter，尊重 `Retry-After`；401 先强制刷新 token 再换号；4xx 客户端错误不重试。**首块屏障**：收到第一个有效 chunk 之前不向客户端写任何字节，所以首块前失败可无损换号；一旦已输出则不重放，避免重复内容/重复计费。
+5. **异常换号重试**：429/配额、401、403、5xx、网络/超时分类处理并冷却对应账号，指数退避 + jitter，尊重 `Retry-After`；401 先强制刷新 token 再换号，连续 3 次 `invalid_grant` 自动标记 `refreshRevoked`（`/accounts` 可见，调度直接跳过，换新 `refresh_token` 后 `POST /reload` 自动解除）；4xx 客户端错误不重试也不冷却账号。**首块屏障**：收到第一个有效 chunk 之前不向客户端写任何字节，所以首块前失败可无损换号；一旦已输出则不重放，避免重复内容/重复计费。
 6. **Claude Code 兼容**：thinking signature 与 `thoughtSignature` 双向搬运 + LRU 缓存回放，历史里缺 signature 的 `tool_use` 也能补上。
 
 ## 模型映射
@@ -146,7 +146,7 @@ AGY_BENCH_BASE=http://127.0.0.1:8080 npm run bench
 ## 验证
 
 ```bash
-npm run selfcheck   # 60/60：协议字段、透传、指纹稳定性、调度、持久化、protobuf
+npm run selfcheck   # 64/64：协议字段、透传、指纹稳定性、调度、持久化、熔断、protobuf
 npm run e2e         # 35/35：本地 mock 上游，三协议 + /v1/responses + 流式 + 换号 + 鉴权/热加载
 npm run unpack      # 解包真实对话（--id / --db / --all）
 npm run evidence    # 生成完整回复截图（Chrome headless，按实测页高截取）
