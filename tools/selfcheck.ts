@@ -7,7 +7,8 @@ import { geminiRequest, geminiNonStream } from '../src/protocol/gemini.ts';
 import { buildEnvelope, computePrefixKey, computeSessionKey, computeRequestId, classify } from '../src/upstream.ts';
 import { Scheduler } from '../src/selector.ts';
 import { decodeProto, collectText } from '../src/protobuf.ts';
-import { loadRuntimeState, flushRuntimeState, type Account } from '../src/accounts.ts';
+import { loadRuntimeState, flushRuntimeState, ensureAccessToken, type Account } from '../src/accounts.ts';
+import { Dispatcher } from '../src/dispatch.ts';
 import { now } from '../src/util.ts';
 
 let pass = 0, fail = 0;
@@ -70,7 +71,7 @@ console.log('\n[2] OpenAI -> internal: full field coverage');
 console.log('\n[3] Claude -> internal: thinking signature replay');
 {
   const body = {
-    model: 'claude-sonnet-4-5', max_tokens: 2048, stream: true,
+    model: 'claude-sonnet-4-5', max_tokens: 2048, temperature: 0.5, top_k: 40, top_p: 0.8, stream: true,
     thinking: { type: 'enabled', budget_tokens: 8000 },
     system: [{ type: 'text', text: 'SYS', cache_control: { type: 'ephemeral' } }],
     tools: [{ name: 'lookup', description: 'd', input_schema: { type: 'object' } }],
@@ -88,7 +89,7 @@ console.log('\n[3] Claude -> internal: thinking signature replay');
   ok('signature + id attached to functionCall', request.contents[1].parts.some((p: any) => p.functionCall?.id === 'tu1' && p.thoughtSignature === 'SIG123'));
   ok('tool_result resolves name + id', request.contents[2].parts[0].functionResponse.name === 'lookup' && request.contents[2].parts[0].functionResponse.id === 'tu1');
   ok('tool_choice any', request.toolConfig.functionCallingConfig.mode === 'ANY');
-  ok('thinking budget + maxOutputTokens guard', request.generationConfig.thinkingConfig.thinkingBudget === 8000 && request.generationConfig.maxOutputTokens === 9024);
+  ok('thinking budget + maxOutputTokens guard + strips incompatible sampling', request.generationConfig.thinkingConfig.thinkingBudget === 8000 && request.generationConfig.maxOutputTokens === 9024 && request.generationConfig.temperature === undefined && request.generationConfig.topK === undefined && request.generationConfig.topP === undefined);
   ok('no unknown proto sidecar on claude', request.xRelayPassthrough === undefined);
   const replay = claudeToGemini({ model: 'm', messages: [{ role: 'assistant', content: [{ type: 'tool_use', id: 'x', name: 'lookup', input: { q: 2 } }] }] }).request;
   ok('signature replayed from cache when absent', replay.contents[0].parts[0].thoughtSignature === 'SIG123');
@@ -133,7 +134,7 @@ console.log('\n[5] Fingerprint / cache-key stability');
   ok('identical input -> byte-identical envelope', stableStringify(env1) === stableStringify(env2));
   ok('prefix key stable', computePrefixKey(JSON.parse(JSON.stringify(request)), 'm', cfg) === pk);
   ok('prefix key changes with prefix', computePrefixKey({ ...request, contents: [{ role: 'user', parts: [{ text: 'other' }] }] }, 'm', cfg) !== pk);
-  ok('requestId stable across retries', computeRequestId(sk, env1, cfg) === computeRequestId(sk, env2, cfg));
+  ok('requestId stable across retries', computeRequestId(sk, stableStringify(request), 'm', cfg) === computeRequestId(sk, stableStringify(JSON.parse(JSON.stringify(request))), 'm', cfg));
   ok('sessionId deterministic', env1.request.sessionId === env2.request.sessionId);
 }
 
@@ -204,6 +205,22 @@ console.log('\n[9] Runtime state persistence');
   b.project_id = undefined;
   loadRuntimeState(stateCfg, [b]);
   ok('restores project_id + active cooldowns and skips expired', b.project_id === 'proj-persisted' && b.cooldownUntil > now() && b.modelCooldown['gemini-3-flash'] > now() && !b.modelCooldown['expired-m']);
+
+  const rev = acct('rev1');
+  rev.refreshRevoked = true;
+  rev.cooldownUntil = now() + 3_600_000;
+  const revSched = new Scheduler([rev], cfg);
+  ok('revoked account skipped by pick and pickRelaxed', revSched.pick({ sessionKey: 's', prefixKey: 'p', model: 'm' }) === null && revSched.pickRelaxed({ sessionKey: 's', prefixKey: 'p', model: 'm' }) === null);
+  let revErr: any;
+  try { await ensureAccessToken(rev, cfg); } catch (e) { revErr = e; }
+  ok('revoked error classifies as retryable 401', revErr?.status === 401 && classify(revErr.status, '', revErr).retryable === true);
+  const disp = new Dispatcher([rev], revSched, { ...cfg, cache: { ...cfg.cache, quotaRefreshMs: 0 } });
+  const reloadedSame = disp.reloadAccounts([acct('rev1')]);
+  ok('reload with same refresh_token keeps revoked + cooldown', reloadedSame[0].refreshRevoked === true && reloadedSame[0].cooldownUntil > now());
+  const fresh = acct('rev1');
+  fresh.refresh_token = 'new-refresh-token';
+  const reloadedNew = disp.reloadAccounts([fresh]);
+  ok('reload with new refresh_token clears revoked + cooldown', reloadedNew[0].refreshRevoked === false && reloadedNew[0].cooldownUntil === 0);
 }
 
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);

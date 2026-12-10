@@ -3,10 +3,10 @@ import { ensureAccessToken, ensureProjectId, refreshMetadata, coolDown, persistT
 import type { Account } from './accounts.ts';
 import { Scheduler } from './selector.ts';
 import {
-  callUpstream, computePrefixKey, computeSessionKey, computeRequestId, buildEnvelope,
+  callUpstream, computePrefixKey, computeSessionKey, computeRequestId,
   upstreamEvents, parseUpstream, classify, isSSEHeaders, usageOf,
 } from './upstream.ts';
-import { jitter, log, now, sleep, sendJson, stableStringify } from './util.ts';
+import { deterministicId, jitter, log, now, sleep, sendJson, stableStringify } from './util.ts';
 
 export type Frontend = {
   protocol: 'openai' | 'responses' | 'claude' | 'gemini' | 'raw';
@@ -29,6 +29,8 @@ export type DispatchInput = {
   frontend: Frontend;
   request: any;
   rawEnvelope?: any;
+  /** pre-serialized request JSON (set by handle), reused by callUpstream */
+  requestJson?: string;
   sessionHeader?: string;
   upstreamMethod?: string;
   res: ServerResponse;
@@ -71,9 +73,11 @@ export class Dispatcher {
         expiry: sameCred ? (old.expiry || a.expiry) : a.expiry,
         project_id: a.project_id || (sameCred ? old.project_id : undefined),
         inFlight: old.inFlight,
-        cooldownUntil: old.cooldownUntil,
-        modelCooldown: old.modelCooldown,
-        consecutiveErrors: old.consecutiveErrors,
+        cooldownUntil: sameCred ? old.cooldownUntil : 0,
+        modelCooldown: sameCred ? old.modelCooldown : {},
+        consecutiveErrors: sameCred ? old.consecutiveErrors : 0,
+        refreshFailures: sameCred ? old.refreshFailures : 0,
+        refreshRevoked: sameCred ? old.refreshRevoked : false,
         lastUsed: old.lastUsed,
         quotaRemaining: old.quotaRemaining,
         availableModels: old.availableModels,
@@ -86,15 +90,22 @@ export class Dispatcher {
   }
 
   private async refreshAllMetadata(): Promise<void> {
-    for (const a of this.accounts) {
-      if (!a.enabled) continue;
-      try {
-        const token = await ensureAccessToken(a, this.cfg);
-        await ensureProjectId(a, this.cfg, token);
-        await refreshMetadata(a, this.cfg, token);
-        if (a.availableModels?.length) this.onModels?.(a.availableModels);
-      } catch (e: any) { log('debug', `metadata refresh skipped for ${a.id}: ${e.message}`); }
-    }
+    const concurrency = Math.max(1, this.cfg.cache?.metadataRefreshConcurrency ?? 4);
+    const queue = this.accounts.filter((a) => a.enabled);
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+      for (;;) {
+        const a = queue[idx++];
+        if (!a) return;
+        try {
+          const token = await ensureAccessToken(a, this.cfg);
+          await ensureProjectId(a, this.cfg, token);
+          await refreshMetadata(a, this.cfg, token);
+          if (a.availableModels?.length) this.onModels?.(a.availableModels);
+        } catch (e: any) { log('debug', `metadata refresh skipped for ${a.id}: ${e.message}`); }
+      }
+    });
+    await Promise.all(workers);
     persistTokens(this.cfg, this.accounts);
   }
 
@@ -103,13 +114,18 @@ export class Dispatcher {
     const model = frontend.model;
     const sessionKey = computeSessionKey(request, model, this.cfg, input.sessionHeader);
     const prefixKey = computePrefixKey(request, model, this.cfg);
-    const protoEnvelope = buildEnvelope({
-      account: this.accounts[0] || ({} as Account), cfg: this.cfg, token: '', model,
-      request, sessionKey, prefixKey, requestId: 'seed', stream: frontend.stream, rawEnvelope: input.rawEnvelope,
-    });
-    const requestId = computeRequestId(sessionKey, protoEnvelope, this.cfg);
+    // Inject sessionId once, before serializing (mirrors buildEnvelope, which
+    // becomes a no-op for this request afterwards).
+    if (!input.rawEnvelope && this.cfg.fingerprint?.injectSessionId && request && typeof request === 'object' && request.sessionId === undefined) {
+      request.sessionId = deterministicId(sessionKey, 's-');
+    }
+    // Serialize the request once: the requestId is derived from these exact
+    // bytes, and callUpstream reuses them instead of re-stringifying the body.
+    // In raw mode the envelope is the whole body, so hash that instead.
+    const requestJson = stableStringify(input.rawEnvelope ?? request);
+    const requestId = computeRequestId(sessionKey, requestJson, model, this.cfg);
 
-    const run = () => this.runAttempts(input, sessionKey, prefixKey, requestId, model);
+    const run = () => this.runAttempts({ ...input, requestJson: input.rawEnvelope ? undefined : requestJson }, sessionKey, prefixKey, requestId, model);
     if (this.cfg.scheduler?.serializeSameSession !== false) {
       return this.scheduler.withSessionLock(sessionKey, run);
     } else return run();
@@ -155,7 +171,7 @@ export class Dispatcher {
 
         let response = await callUpstream({
           account, cfg: this.cfg, token, model, request, sessionKey, prefixKey, requestId,
-          stream: frontend.stream, rawEnvelope: input.rawEnvelope, signal: input.signal,
+          stream: frontend.stream, rawEnvelope: input.rawEnvelope, requestJson: input.requestJson, signal: input.signal,
           method: input.upstreamMethod, baseUrlIndex: attempt,
         });
 
@@ -165,7 +181,7 @@ export class Dispatcher {
           token = await ensureAccessToken(account, this.cfg, true);
           response = await callUpstream({
             account, cfg: this.cfg, token, model, request, sessionKey, prefixKey, requestId,
-            stream: frontend.stream, rawEnvelope: input.rawEnvelope, signal: input.signal,
+            stream: frontend.stream, rawEnvelope: input.rawEnvelope, requestJson: input.requestJson, signal: input.signal,
             method: input.upstreamMethod, baseUrlIndex: attempt,
           });
         }

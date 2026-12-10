@@ -1,6 +1,7 @@
 /** Shared helpers for the three frontends. The internal representation is a Gemini
  *  GenerateContentRequest, but no field is ever dropped: unmapped client fields are
  *  carried in a sidecar on the request so the payload remains fully transparent. */
+import { now } from '../util.ts';
 
 const GEMINI_PASSTHROUGH_KEYS = ['safetySettings', 'cachedContent', 'labels'];
 
@@ -26,25 +27,70 @@ export function mergeConsecutiveContents(contents: any[]): any[] {
   return out;
 }
 
-/** Convert remote http(s) fileData parts into inlineData base64 (v1internal rejects external URLs). */
+/** Remote media cache: the same URL was re-downloaded on every request.
+ *  Byte-budgeted (64 MiB) FIFO eviction; entries expire after 10 minutes.
+ *  Cached parts are treated as immutable downstream. */
+const MEDIA_CACHE_TTL_MS = 10 * 60 * 1000;
+const MEDIA_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const mediaCache = new Map<string, { at: number; bytes: number; part: any }>();
+let mediaCacheBytes = 0;
+
+function mediaCacheGet(uri: string): any | undefined {
+  const e = mediaCache.get(uri);
+  if (!e) return undefined;
+  if (now() - e.at > MEDIA_CACHE_TTL_MS) {
+    mediaCache.delete(uri);
+    mediaCacheBytes -= e.bytes;
+    return undefined;
+  }
+  return e.part;
+}
+
+function mediaCachePut(uri: string, part: any, bytes: number): void {
+  const prev = mediaCache.get(uri);
+  if (prev) mediaCacheBytes -= prev.bytes;
+  mediaCache.set(uri, { at: now(), bytes, part });
+  mediaCacheBytes += bytes;
+  while (mediaCacheBytes > MEDIA_CACHE_MAX_BYTES && mediaCache.size > 1) {
+    const oldest = mediaCache.keys().next().value!;
+    mediaCacheBytes -= mediaCache.get(oldest)!.bytes;
+    mediaCache.delete(oldest);
+  }
+}
+
+/** Convert remote http(s) fileData parts into inlineData base64 (v1internal rejects external URLs).
+ *  Unique URLs in one request are fetched in parallel; results are cached by URL. */
 export async function resolveRemoteMedia(request: any): Promise<void> {
   const contents = request?.contents;
   if (!Array.isArray(contents)) return;
+  const byUri = new Map<string, Array<{ parts: any[]; i: number }>>();
   for (const c of contents) {
     if (!Array.isArray(c?.parts)) continue;
     for (let i = 0; i < c.parts.length; i++) {
       const uri = c.parts[i]?.fileData?.fileUri;
       if (typeof uri !== 'string' || !/^https?:\/\//i.test(uri)) continue;
-      try {
-        const res = await fetch(uri, { signal: AbortSignal.timeout(10_000) });
-        if (!res.ok) continue;
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length > 10 * 1024 * 1024) continue;
-        const ct = (res.headers.get('content-type') || c.parts[i].fileData.mimeType || 'image/png').split(';')[0].trim();
-        c.parts[i] = { inlineData: { mimeType: ct, data: buf.toString('base64') } };
-      } catch { /* keep original part if unreachable */ }
+      const list = byUri.get(uri) ?? [];
+      list.push({ parts: c.parts, i });
+      byUri.set(uri, list);
     }
   }
+  await Promise.all([...byUri.entries()].map(async ([uri, locs]) => {
+    const cached = mediaCacheGet(uri);
+    if (cached) {
+      for (const { parts, i } of locs) parts[i] = cached;
+      return;
+    }
+    try {
+      const res = await fetch(uri, { signal: AbortSignal.timeout(10_000) });
+      if (!res.ok) return;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 10 * 1024 * 1024) return;
+      const ct = (res.headers.get('content-type') || locs[0].parts[locs[0].i].fileData.mimeType || 'image/png').split(';')[0].trim();
+      const part = { inlineData: { mimeType: ct, data: buf.toString('base64') } };
+      mediaCachePut(uri, part, part.inlineData.data.length * 2);
+      for (const { parts, i } of locs) parts[i] = part;
+    } catch { /* keep original part if unreachable */ }
+  }));
 }
 
 export function textOfParts(parts: any[] | undefined): string {

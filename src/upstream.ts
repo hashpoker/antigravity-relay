@@ -16,6 +16,8 @@ export type UpstreamCall = {
   method?: string;
   /** raw Cloud Code envelope mode: caller supplied the full envelope already */
   rawEnvelope?: any;
+  /** pre-serialized request JSON (from the dispatcher), reused to avoid re-stringifying the body */
+  requestJson?: string;
   stream: boolean;
   extraHeaders?: Record<string, string>;
   signal?: AbortSignal;
@@ -95,6 +97,26 @@ export function buildEnvelope(call: UpstreamCall): any {
   return env;
 }
 
+/**
+ * Serialize the envelope around an already-serialized request, byte-identical
+ * to stableStringify(envelope): same key order, same omission rules as
+ * buildEnvelope (project omitted when falsy, requestType/userAgent/metadata
+ * omitted in strictPassthrough). Avoids re-stringifying a large request body
+ * on every attempt.
+ */
+export function assembleEnvelopeBody(envelope: any, requestJson: string): string {
+  const out: string[] = ['{'];
+  out.push(`"model":${JSON.stringify(envelope.model)}`);
+  if (envelope.project) out.push(`,"project":${JSON.stringify(envelope.project)}`);
+  if (envelope.requestType !== undefined) out.push(`,"requestType":${JSON.stringify(envelope.requestType)}`);
+  if (envelope.userAgent !== undefined) out.push(`,"userAgent":${JSON.stringify(envelope.userAgent)}`);
+  out.push(`,"requestId":${JSON.stringify(envelope.requestId)}`);
+  out.push(`,"request":${requestJson}`);
+  if (envelope.metadata !== undefined) out.push(`,"metadata":${JSON.stringify(envelope.metadata)}`);
+  out.push('}');
+  return out.join('');
+}
+
 export async function callUpstream(call: UpstreamCall): Promise<NetResponse> {
   const urls: string[] = call.cfg.upstream.baseUrls || [];
   const base = urls[(call.baseUrlIndex ?? 0) % Math.max(1, urls.length)];
@@ -102,14 +124,19 @@ export async function callUpstream(call: UpstreamCall): Promise<NetResponse> {
   const wantsSse = call.method ? /stream/i.test(call.method) : true;
   const url = `${base}/${call.cfg.upstream.apiVersion}:${method}${wantsSse ? '?alt=sse' : ''}`;
   const envelope = buildEnvelope(call);
-  const body = stableStringify(envelope);
+  const body = call.rawEnvelope || !call.requestJson
+    ? stableStringify(envelope)
+    : assembleEnvelopeBody(envelope, call.requestJson);
   const headers = { ...fingerprintHeaders(call.account, call.cfg, call.token, call.stream), ...(call.extraHeaders || {}) };
   log('debug', `upstream ${call.account.id} method=${method} bytes=${Buffer.byteLength(body)} requestId=${call.requestId}`);
   return netRequest(url, {
     method: 'POST',
     headers,
     body,
-    timeoutMs: call.cfg.upstream?.firstByteTimeoutMs ?? 180000,
+    // Socket timeout must match the stream idle watchdog, not the first-byte
+    // one: a long thinking gap is idle time, and the watchdog (not the
+    // socket) owns that decision.
+    timeoutMs: call.cfg.upstream?.idleTimeoutMs ?? 300000,
     proxy: call.account.proxy,
   });
 }
@@ -123,33 +150,30 @@ export async function* upstreamEvents(
 ): AsyncGenerator<Uint8Array> {
   const first = cfg.upstream?.firstByteTimeoutMs ?? 180000;
   const idle = cfg.upstream?.idleTimeoutMs ?? 300000;
-  let gotFirst = false;
   const stream: any = res.stream;
   const iterator: AsyncIterator<Uint8Array> = stream[Symbol.asyncIterator]();
   const onAbort = () => { try { stream.destroy(new Error('client_aborted')); } catch { /* already gone */ } };
   signal?.addEventListener('abort', onAbort, { once: true });
+  // One resettable watchdog: destroying the Node stream rejects iterator.next()
+  // directly without retaining per-chunk Promise.race reaction closures.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const arm = (label: string, ms: number): void => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      try { stream.destroy(new Error(label)); } catch { /* already gone */ }
+    }, ms);
+    timer.unref?.();
+  };
   try {
+    arm('upstream_first_byte_timeout', first);
     for (;;) {
-      const label = gotFirst ? 'upstream_idle_timeout' : 'upstream_first_byte_timeout';
-      const wait = gotFirst ? idle : first;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeout = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
-          try { stream.destroy(new Error(label)); } catch { /* already gone */ }
-          reject(new Error(label));
-        }, wait);
-        timer.unref?.();
-      });
-      let r: IteratorResult<Uint8Array>;
-      const pending = iterator.next();
-      pending.catch(() => { /* avoid unhandled rejection when the watchdog wins */ });
-      try { r = await Promise.race([pending, timeout]); }
-      finally { if (timer) clearTimeout(timer); }
+      const r = await iterator.next();
       if (r.done) break;
-      gotFirst = true;
+      arm('upstream_idle_timeout', idle);
       yield r.value;
     }
   } finally {
+    if (timer) clearTimeout(timer);
     signal?.removeEventListener('abort', onAbort);
   }
 }
@@ -203,9 +227,9 @@ export function computeSessionKey(request: any, model: string, cfg: any, headerK
   return computePrefixKey(request, model, cfg);
 }
 
-export function computeRequestId(sessionKey: string, envelope: any, cfg: any): string {
+export function computeRequestId(sessionKey: string, requestJson: string, model: string, cfg: any): string {
   if (!cfg.fingerprint?.reuseRequestIdOnRetry) return `agent-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  return deterministicId(`${sessionKey}|${stableStringify(envelope)}`, 'agent-');
+  return deterministicId(`${sessionKey}|${model}|${requestJson}`, 'agent-');
 }
 
 export function isSSEHeaders(res: NetResponse): boolean {

@@ -122,8 +122,14 @@ export function claudeToGemini(body: any, opts: { enableThinking?: boolean } = {
   } else if (opts.enableThinking) {
     gen.thinkingConfig = { includeThoughts: true };
   }
-  if (gen.thinkingConfig?.includeThoughts && gen.thinkingConfig.thinkingBudget && gen.maxOutputTokens !== undefined && gen.maxOutputTokens <= gen.thinkingConfig.thinkingBudget) {
-    gen.maxOutputTokens = gen.thinkingConfig.thinkingBudget + 1024;
+  if (gen.thinkingConfig?.includeThoughts) {
+    // Claude extended thinking rejects non-1 temperature, top_k, and top_p < 0.95
+    delete gen.temperature;
+    delete gen.topK;
+    if (gen.topP !== undefined && gen.topP < 0.95) delete gen.topP;
+    if (gen.thinkingConfig.thinkingBudget && gen.maxOutputTokens !== undefined && gen.maxOutputTokens <= gen.thinkingConfig.thinkingBudget) {
+      gen.maxOutputTokens = gen.thinkingConfig.thinkingBudget + 1024;
+    }
   }
   if (body.output_config?.format?.type === 'json_schema' && body.output_config.format.schema) {
     gen.responseMimeType = 'application/json';

@@ -54,7 +54,7 @@ export class Scheduler {
   }
 
   private eligible(a: Account, ctx: SelectContext): boolean {
-    if (!a.enabled) return false;
+    if (!a.enabled || a.refreshRevoked) return false;
     if (ctx.exclude?.has(a.id)) return false;
     if (a.cooldownUntil > now()) return false;
     const cap = a.maxConcurrency ?? this.config?.scheduler?.maxConcurrencyPerAccount ?? 2;
@@ -93,7 +93,7 @@ export class Scheduler {
   pickRelaxed(ctx: SelectContext): Account | null {
     const normal = this.pick(ctx);
     if (normal) return normal;
-    const relaxed = this.accounts.filter((a) => a.enabled && !ctx.exclude?.has(a.id) && a.cooldownUntil <= now());
+    const relaxed = this.accounts.filter((a) => a.enabled && !a.refreshRevoked && !ctx.exclude?.has(a.id) && a.cooldownUntil <= now());
     if (!relaxed.length) return null;
     relaxed.sort((x, y) => x.inFlight - y.inFlight || x.consecutiveErrors - y.consecutiveErrors);
     return relaxed[0];

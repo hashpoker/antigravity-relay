@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync } from '
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { fetchJson } from './net.ts';
-import { ROOT, log, now } from './util.ts';
+import { ROOT, log, now, sleep } from './util.ts';
 
 export type Account = {
   id: string;
@@ -29,6 +29,10 @@ export type Account = {
   tier?: string;
   lastError?: string;
   refreshing?: Promise<string>;
+  /** consecutive invalid_grant refresh failures; >= 3 marks the token revoked */
+  refreshFailures?: number;
+  /** refresh token proven revoked: skip token refreshes until reload */
+  refreshRevoked?: boolean;
 };
 
 function normalize(raw: any, index: number, cfg: any): Account {
@@ -51,6 +55,8 @@ function normalize(raw: any, index: number, cfg: any): Account {
     modelCooldown: {},
     consecutiveErrors: 0,
     lastUsed: 0,
+    refreshFailures: 0,
+    refreshRevoked: false,
   };
   if (!a.refresh_token && !a.access_token) log('warn', `account ${a.id} has no credentials`);
   return a;
@@ -183,6 +189,12 @@ export function persistTokens(cfg: any, accounts: Account[]): void {
 export async function ensureAccessToken(a: Account, cfg: any, force = false): Promise<string> {
   const skew = 90_000;
   if (!force && a.access_token && (!a.expiry || a.expiry - now() > skew)) return a.access_token;
+  if (a.refreshRevoked) {
+    const err: any = new Error(`token_refresh_revoked: ${a.id} refresh token was revoked; re-authorize with 'npm run login' and reload the relay`);
+    err.status = 401;
+    err.kind = '401';
+    throw err;
+  }
   if (a.refreshing) return a.refreshing;
   a.refreshing = (async () => {
     if (!a.refresh_token) {
@@ -205,6 +217,14 @@ export async function ensureAccessToken(a: Account, cfg: any, force = false): Pr
     if (res.status !== 200 || !res.data?.access_token) {
       const detail = String(res.data?.error_description || res.data?.error || res.raw || '').slice(0, 200);
       log('error', `token refresh failed for ${a.id}: ${res.status} ${detail}`);
+      if (res.status === 400 && String(res.data?.error || '') === 'invalid_grant') {
+        a.refreshFailures = (a.refreshFailures || 0) + 1;
+        if (a.refreshFailures >= 3 && !a.refreshRevoked) {
+          a.refreshRevoked = true;
+          a.cooldownUntil = Math.max(a.cooldownUntil, now() + 24 * 3600 * 1000);
+          log('warn', `refresh token for ${a.id} looks revoked (invalid_grant x${a.refreshFailures}); re-authorize with 'npm run login' and reload the relay`);
+        }
+      }
       const err: any = new Error(`token_refresh_failed: ${res.status} ${detail}`);
       err.status = res.status;
       err.kind = res.status === 400 || res.status === 401 ? '401' : '5xx';
@@ -212,6 +232,7 @@ export async function ensureAccessToken(a: Account, cfg: any, force = false): Pr
     }
     a.access_token = res.data.access_token;
     a.expiry = now() + Number(res.data.expires_in || 3600) * 1000;
+    a.refreshFailures = 0;
     if (res.data.refresh_token && res.data.refresh_token !== a.refresh_token) a.refresh_token = res.data.refresh_token;
     log('debug', `refreshed access token for ${a.id}`);
     return a.access_token as string;
@@ -224,22 +245,37 @@ export async function ensureAccessToken(a: Account, cfg: any, force = false): Pr
 export async function ensureProjectId(a: Account, cfg: any, token: string): Promise<string | undefined> {
   if (a.project_id) return a.project_id;
   const base = cfg.upstream.baseUrls[0];
-  try {
-    const res = await fetchJson(`${base}/${cfg.upstream.apiVersion}:loadCodeAssist`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'authorization': `Bearer ${token}`, 'user-agent': a.userAgent || cfg.upstream.userAgent },
-      body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY', ...cfg.upstream.metadata } }),
-      timeoutMs: 30000,
-      proxy: a.proxy,
-    });
-    const project = res.data?.cloudaicompanionProject;
-    if (typeof project === 'string' && project) { a.project_id = project; return project; }
-    const tier = res.data?.allowedTiers?.find?.((t: any) => t.isDefault)?.id;
-    if (tier) a.tier = tier;
-    log('warn', `project discovery returned no id for ${a.id}, continuing without project field`);
-  } catch (e: any) {
-    log('warn', `project discovery failed for ${a.id}: ${e.message}`);
+  // One retry: a transient failure here degrades every later request (no
+  // project field), so a second attempt is worth the extra second.
+  let res: any;
+  let lastErr: any;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      res = await fetchJson(`${base}/${cfg.upstream.apiVersion}:loadCodeAssist`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'authorization': `Bearer ${token}`, 'user-agent': a.userAgent || cfg.upstream.userAgent },
+        body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY', ...cfg.upstream.metadata } }),
+        timeoutMs: 30000,
+        proxy: a.proxy,
+      });
+      if (res.status < 500) break;
+      lastErr = new Error(`loadCodeAssist ${res.status}`);
+      res = undefined;
+    } catch (e: any) {
+      lastErr = e;
+      res = undefined;
+    }
+    if (attempt === 0) await sleep(1000);
   }
+  if (!res) {
+    log('warn', `project discovery failed for ${a.id}: ${lastErr?.message || 'unknown error'}`);
+    return undefined;
+  }
+  const project = res.data?.cloudaicompanionProject;
+  if (typeof project === 'string' && project) { a.project_id = project; return project; }
+  const tier = res.data?.allowedTiers?.find?.((t: any) => t.isDefault)?.id;
+  if (tier) a.tier = tier;
+  log('warn', `project discovery returned no id for ${a.id}, continuing without project field`);
   return undefined;
 }
 
@@ -298,6 +334,7 @@ export function accountSnapshot(accounts: Account[]): any[] {
     consecutiveErrors: a.consecutiveErrors,
     lastUsed: a.lastUsed ? new Date(a.lastUsed).toISOString() : undefined,
     lastError: a.lastError,
+    refreshRevoked: a.refreshRevoked || undefined,
     models: a.availableModels?.length,
   }));
 }

@@ -115,8 +115,15 @@ export function openaiToGemini(body: any, opts: { enableThinking?: boolean } = {
   } else if (opts.enableThinking) {
     gen.thinkingConfig = { includeThoughts: true };
   }
-  if (gen.thinkingConfig?.includeThoughts && gen.thinkingConfig.thinkingBudget && gen.maxOutputTokens !== undefined && gen.maxOutputTokens <= gen.thinkingConfig.thinkingBudget) {
-    gen.maxOutputTokens = gen.thinkingConfig.thinkingBudget + 1024;
+  if (gen.thinkingConfig?.includeThoughts) {
+    if (/claude/i.test(String(body.model || ''))) {
+      delete gen.temperature;
+      delete gen.topK;
+      if (gen.topP !== undefined && gen.topP < 0.95) delete gen.topP;
+    }
+    if (gen.thinkingConfig.thinkingBudget && gen.maxOutputTokens !== undefined && gen.maxOutputTokens <= gen.thinkingConfig.thinkingBudget) {
+      gen.maxOutputTokens = gen.thinkingConfig.thinkingBudget + 1024;
+    }
   }
   if (body.logprobs !== undefined) { gen.responseLogprobs = body.logprobs; if (body.top_logprobs !== undefined) gen.logprobs = body.top_logprobs; }
   if (body.modalities) gen.responseModalities = body.modalities;
