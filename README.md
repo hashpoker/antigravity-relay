@@ -20,31 +20,42 @@
 
 对话本体在 `~/.gemini/antigravity/conversations/<uuid>.db` 的 `steps.step_payload`，是 protobuf，客户端不提供 `.proto`。`src/protobuf.ts` 直接按 wire format 解码（varint / length-delimited / group / 递归探测嵌套 message），`tools/unpack.ts` 把 AI 侧正文（`f20.f1`）、思考（`f20.f3`）抽出来，`f20.f8` 是重复渲染会去重。用户消息在 `f19.*`，不导出。
 
-端点与配置：`daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent`（主聊天 SSE）、`loadCodeAssist`、`fetchAvailableModels`、`fetchUserInfo`、`retrieveUserQuotaSummary` 等。OAuth 走 `oauth2.googleapis.com/token`，`metadata.ideType = ANTIGRAVITY`。非敏感默认常量在 `config/default.json`；**OAuth `clientId` / `clientSecret` 不内置在仓库中**，请按下方「运行」章节通过环境变量或本地配置传入。
+端点与配置：`daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent`（主聊天 SSE）、`loadCodeAssist`、`fetchAvailableModels`、`fetchUserInfo`、`retrieveUserQuotaSummary` 等。OAuth 走 `oauth2.googleapis.com/token`，`metadata.ideType = ANTIGRAVITY`。非敏感默认常量在 `config/default.json`；**OAuth `clientId` / `clientSecret` 不内置在仓库中** —— `npm run login` 会在运行时从本机 Antigravity 客户端安装包里提取这对公开凭据（按平台发现 macOS / Linux / Windows 路径）；安装路径非标准或客户端升级导致结构变化时，用 `AGY_CLIENT_ID` / `AGY_CLIENT_SECRET`、`AGY_APP_DIR` / `AGY_OAUTH_CLIENT_FILE` 显式指定。
 
 ## 运行
 
 环境要求：**Node.js >= 22.6**（零第三方依赖，无需 `npm install`）。
 
 ```bash
-# 1. 账号（参考 config/accounts.example.json）
-cp config/accounts.example.json config/accounts.json
-# 或用环境变量：AGY_ACCOUNTS_JSON='[{"id":"a1","refresh_token":"1//..."}]'
+# 1. 取号（推荐）：PKCE 授权一次，自动写入 config/accounts.json
+npm run login
+#    --list 查看本机提取到的 OAuth client（脱敏）；--pair N 切换；--no-browser 只打印 URL
+#    --port 8090 指定回调端口（被占用时自动换随机端口）；--check 离线自检（不联网/不开浏览器）
+#    非标准安装路径：AGY_APP_DIR=<客户端目录> 或 AGY_OAUTH_CLIENT_FILE=<main.js|app.asar>
+#    解析到的公开 client 凭据缓存在 config/.oauth-client-cache.json（首次运行自动加入 .gitignore）
+#    凭据手动覆盖：AGY_CLIENT_ID / AGY_CLIENT_SECRET
+#    不用取号工具也完全可以：手动填 cp config/accounts.example.json config/accounts.json
+#    或用环境变量（优先级高于文件）：AGY_ACCOUNTS_JSON='[{"id":"a1","refresh_token":"1//..."}]'
 
-# 2. OAuth Client（若通过 refresh_token 刷新 token，必须提供；直接传 access_token 则可省略）
-#    可通过环境变量传入，或写在 config/local.json 的 upstream / 单账号字段 client_id & client_secret
-export AGY_CLIENT_ID='...'
-export AGY_CLIENT_SECRET='...'
-
-# 3. 出口代理（如需代理访问 Google 域名）。程序会自动探测常见本地代理端口，
+# 2. 出口代理（如需代理访问 Google 域名）。程序会自动探测常见本地代理端口，
 #    也可用 AGY_UPSTREAM_PROXY 显式指定（设为 direct/none 强制直连），或按账号配 proxy 字段
 export AGY_UPSTREAM_PROXY=http://127.0.0.1:7897
 
-# 4. 启动（默认监听 http://127.0.0.1:8080）
+# 3. 启动（默认监听 http://127.0.0.1:8080）
 npm start
 ```
 
 账号字段：`id / email / refresh_token`，可选 `access_token / expiry / project_id / client_id / client_secret / proxy / userAgent / weight / maxConcurrency / enabled`。`project_id` 不填会自动用 `loadCodeAssist` 发现并缓存；`AGY_PERSIST_TOKENS=1` 才回写文件，默认不碰你的账号文件。
+
+### 手动配置账号（可选，不跑 `npm run login`）
+
+`npm start` 不依赖取号工具，只要账号来源里有账号就能启动。加载优先级：`AGY_ACCOUNTS_JSON` > `cfg.accountsFile`（默认 `config/accounts.json`，可在 `config/local.json` 里改路径）；文件内容支持纯数组或 `{"accounts":[...]}` 两种形式。
+
+- 只填 `access_token` 也能用（会过期），此时**不需要** `refresh_token`，也不需要 OAuth client 凭据。
+- 用 `refresh_token` 时必须提供 client 凭据，三处任选：单账号的 `client_id` / `client_secret`、`config/local.json` 的 `upstream.clientId` / `clientSecret`、或环境变量 `AGY_CLIENT_ID` / `AGY_CLIENT_SECRET`。
+- `config/accounts.json` 被 `.gitignore` 排除，不会误提交凭据。
+
+`npm run login` 会一并写入首次换到的 `access_token` / `expiry` 和该账号的 `client_id` / `client_secret`，首个请求无需立刻再刷 token；重复运行按 email / refresh_token 去重更新，不覆盖其它账号。输出文件 mode 0600、`config/accounts.json` 已被 `.gitignore` 排除，全程不打印 code / token / secret，邮箱脱敏显示。
 
 ### 中转站模式：多用户 key
 
@@ -146,12 +157,17 @@ AGY_BENCH_BASE=http://127.0.0.1:8080 npm run bench
 ## 验证
 
 ```bash
-npm run selfcheck   # 64/64：协议字段、透传、指纹稳定性、调度、持久化、熔断、protobuf
-npm run e2e         # 35/35：本地 mock 上游，三协议 + /v1/responses + 流式 + 换号 + 鉴权/热加载
-npm run unpack      # 解包真实对话（--id / --db / --all）
-npm run evidence    # 生成完整回复截图（Chrome headless，按实测页高截取）
+npm run selfcheck          # 64/64：协议字段、透传、指纹稳定性、调度、持久化、熔断、protobuf
+npm run e2e                # 35/35：本地 mock 上游，三协议 + /v1/responses + 流式 + 换号 + 鉴权/热加载
+npm run login -- --check   # 取号工具离线自检：跨平台凭据发现、回调端口兜底、路径/忽略规则
+npm run unpack             # 解包真实对话（--id / --db / --all）
+npm run evidence           # 生成完整回复截图（Chrome headless，按实测页高截取）
 ```
 
 ## 风险
 
-这条链路是非官方 Cloud Code 内部接口，账号有被限流/封禁风险，Google 可随时变更。请只用自己可控的备用账号，别放生产凭据。日志默认脱敏 token 与邮箱。
+这条链路调用非官方 Cloud Code 内部接口。按 **2026-12-01 更新的 Antigravity 附加服务条款第 6 条**，在官方运行时之外使用 OAuth 凭据、把 harness 当作裸模型代理、以及共享 / 聚合（pooling）个人额度，均属**明令禁止**；命中后返回 `403 TOS_VIOLATION` 并停用 Antigravity（及 Gemini CLI）权限、提供申诉通道，按新条款不再牵连整个 Google 账号。2026-11 已有针对反代与切号工具的批量清理。
+
+本项目做的指纹稳定、缓存亲和、并发控制只降低流量层的异常特征，**改变不了条款定性**；检测位于服务端接口之后，本地请求头与调用节奏无法规避。请只用自己可控的备用账号，别放生产凭据；日志默认脱敏 token 与邮箱。
+
+合规替代：用**未修改的官方运行时**走受支持接口（`agy -p` 无头 CLI、`agy acp` 接入编辑器 UI、被其它 harness 当 tool / subagent 调用），或直接用 AI Studio / Gemini Enterprise 的**按量 API key** —— 后者可任意并发、多 key 池化、三协议转换，代价是按 token 付费。注意订阅额度本身不允许从程序调用，这是「既使用订阅额度又合规」不成立的根因；把上游换成按量 API 时，本仓库的调度器、协议层与 benchmark 框架均可保留。

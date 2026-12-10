@@ -6,3 +6,4 @@ config/local.json
 config/usage.json
 config/runtime-state.json
 *.tmp
+config/.oauth-client-cache.json
