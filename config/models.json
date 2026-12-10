@@ -26,5 +26,6 @@
     { "match": "^gemini-3\\.1-pro-preview.*$", "target": "gemini-3.1-pro-high" },
     { "match": "^gemini-3-pro-high.*$", "target": "gemini-3.1-pro-high" }
   ],
+  "fallbacks": {},
   "thinkingSuffixes": ["-thinking", ":thinking"]
 }

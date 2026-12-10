@@ -31,6 +31,8 @@ export type DispatchInput = {
   rawEnvelope?: any;
   /** pre-serialized request JSON (set by handle), reused by callUpstream */
   requestJson?: string;
+  /** optional ordered fallback models tried only if all accounts fail on the primary model before output */
+  fallbackModels?: string[];
   sessionHeader?: string;
   upstreamMethod?: string;
   res: ServerResponse;
@@ -137,125 +139,138 @@ export class Dispatcher {
     sessionKey: string,
     prefixKey: string,
     requestId: string,
-    model: string,
+    primaryModel: string,
   ): Promise<{ prompt: number; completion: number }> {
     const { frontend, request, res } = input;
     const maxRetries = this.cfg.scheduler?.maxRetries ?? 4;
-    const tried = new Set<string>();
+    const modelsToTry = [primaryModel, ...(input.fallbackModels || []).filter((m) => m && m !== primaryModel)];
     const attempts: Attempt[] = [];
     let lastErr: any;
     let requestUsage: { prompt: number; completion: number; cached: number } = { prompt: 0, completion: 0, cached: 0 };
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const ctx = { sessionKey, prefixKey, model, exclude: tried };
-      let account = this.scheduler.pick(ctx);
-      if (!account) {
-        account = this.scheduler.pickRelaxed(ctx);
-        if (account) await sleep(jitter(120 + attempt * 150));
+    for (let mi = 0; mi < modelsToTry.length; mi++) {
+      const model = modelsToTry[mi];
+      if (mi > 0) {
+        log('warn', `model fallback ${modelsToTry[mi - 1]} -> ${model}`);
+        if (!res.headersSent) res.setHeader('x-mapped-model', model);
       }
-      if (!account) {
-        lastErr = Object.assign(new Error(`no eligible account (tried: ${[...tried].join(',') || 'none'})`), { status: 503 });
-        break;
-      }
-      tried.add(account.id);
-      if (attempt > 0) { this.scheduler.stats.retries++; this.scheduler.stats.accountSwitches++; }
-      this.scheduler.bind(account, ctx);
-      let streamStarted = false;
-      const chunks: any[] = [];
-      requestUsage = { prompt: 0, completion: 0, cached: 0 };
+      const tried = new Set<string>();
+      let stopAll = false;
 
-      try {
-        let token = await ensureAccessToken(account, this.cfg, false);
-        const hadProject = !!account.project_id;
-        await ensureProjectId(account, this.cfg, token);
-        if (!hadProject && account.project_id) scheduleStateSave(this.cfg, this.accounts);
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        const ctx = { sessionKey, prefixKey, model, exclude: tried };
+        let account = this.scheduler.pick(ctx);
+        if (!account) {
+          account = this.scheduler.pickRelaxed(ctx);
+          if (account) await sleep(jitter(120 + attempt * 150));
+        }
+        if (!account) {
+          lastErr = Object.assign(new Error(`no eligible account for ${model} (tried: ${[...tried].join(',') || 'none'})`), { status: 503 });
+          break;
+        }
+        tried.add(account.id);
+        if (attempt > 0) { this.scheduler.stats.retries++; this.scheduler.stats.accountSwitches++; }
+        this.scheduler.bind(account, ctx);
+        let streamStarted = false;
+        const chunks: any[] = [];
+        requestUsage = { prompt: 0, completion: 0, cached: 0 };
 
-        let response = await callUpstream({
-          account, cfg: this.cfg, token, model, request, sessionKey, prefixKey, requestId,
-          stream: frontend.stream, rawEnvelope: input.rawEnvelope, requestJson: input.requestJson, signal: input.signal,
-          method: input.upstreamMethod, baseUrlIndex: attempt,
-        });
+        try {
+          let token = await ensureAccessToken(account, this.cfg, false);
+          const hadProject = !!account.project_id;
+          await ensureProjectId(account, this.cfg, token);
+          if (!hadProject && account.project_id) scheduleStateSave(this.cfg, this.accounts);
 
-        // 401: force-refresh this account's token once before switching accounts
-        if (response.status === 401 && account.refresh_token) {
-          await response.text().catch(() => '');
-          token = await ensureAccessToken(account, this.cfg, true);
-          response = await callUpstream({
+          let response = await callUpstream({
             account, cfg: this.cfg, token, model, request, sessionKey, prefixKey, requestId,
             stream: frontend.stream, rawEnvelope: input.rawEnvelope, requestJson: input.requestJson, signal: input.signal,
             method: input.upstreamMethod, baseUrlIndex: attempt,
           });
-        }
 
-        if (response.status !== 200) {
-          const raw = await response.text().catch(() => '');
-          const info = classify(response.status, raw, undefined, true);
-          attempts.push({ account, status: response.status, kind: info.kind, message: info.message });
-          if (info.kind !== 'client') this.onFailure(account, info.kind, model, info.retryAfterMs, info.reason);
-          lastErr = Object.assign(new Error(`upstream ${response.status}: ${info.message}`), { status: response.status, info });
-          if (!info.retryable || attempt === maxRetries) break;
-          await sleep(jitter(Math.min(this.cfg.scheduler.maxDelayMs, info.retryAfterMs || this.cfg.scheduler.baseDelayMs * 2 ** attempt)));
-          continue;
-        }
-
-        const isSSE = isSSEHeaders(response);
-        const parsed = parseUpstream(upstreamEvents(response, this.cfg, input.signal), isSSE);
-
-        for await (const chunk of parsed) {
-          if (chunk === undefined || chunk === null) continue;
-          chunks.push(chunk);
-          const usage = usageOf(chunk);
-          if (usage.prompt > requestUsage.prompt) requestUsage.prompt = usage.prompt;
-          if (usage.completion > requestUsage.completion) requestUsage.completion = usage.completion;
-          if (usage.cached > requestUsage.cached) requestUsage.cached = usage.cached;
-          if (!streamStarted) {
-            if (frontend.stream) frontend.begin(res);
-            streamStarted = true;
+          // 401: force-refresh this account's token once before switching accounts
+          if (response.status === 401 && account.refresh_token) {
+            await response.text().catch(() => '');
+            token = await ensureAccessToken(account, this.cfg, true);
+            response = await callUpstream({
+              account, cfg: this.cfg, token, model, request, sessionKey, prefixKey, requestId,
+              stream: frontend.stream, rawEnvelope: input.rawEnvelope, requestJson: input.requestJson, signal: input.signal,
+              method: input.upstreamMethod, baseUrlIndex: attempt,
+            });
           }
-          if (frontend.stream) {
-            frontend.emit(res, chunk);
-            if (res.writableNeedDrain && !res.writableEnded && !res.destroyed) {
-              await new Promise<void>((resolve) => {
-                const done = () => { res.off('drain', done); res.off('close', done); resolve(); };
-                res.once('drain', done);
-                res.once('close', done);
-              });
+
+          if (response.status !== 200) {
+            const raw = await response.text().catch(() => '');
+            const info = classify(response.status, raw, undefined, true);
+            attempts.push({ account, status: response.status, kind: info.kind, message: info.message });
+            if (info.kind !== 'client') this.onFailure(account, info.kind, model, info.retryAfterMs, info.reason);
+            lastErr = Object.assign(new Error(`upstream ${response.status}: ${info.message}`), { status: response.status, info });
+            if (info.kind === 'client') { stopAll = true; break; }
+            if (!info.retryable || attempt === maxRetries) break;
+            await sleep(jitter(Math.min(this.cfg.scheduler.maxDelayMs, info.retryAfterMs || this.cfg.scheduler.baseDelayMs * 2 ** attempt)));
+            continue;
+          }
+
+          const isSSE = isSSEHeaders(response);
+          const parsed = parseUpstream(upstreamEvents(response, this.cfg, input.signal), isSSE);
+
+          for await (const chunk of parsed) {
+            if (chunk === undefined || chunk === null) continue;
+            chunks.push(chunk);
+            const usage = usageOf(chunk);
+            if (usage.prompt > requestUsage.prompt) requestUsage.prompt = usage.prompt;
+            if (usage.completion > requestUsage.completion) requestUsage.completion = usage.completion;
+            if (usage.cached > requestUsage.cached) requestUsage.cached = usage.cached;
+            if (!streamStarted) {
+              if (frontend.stream) frontend.begin(res);
+              streamStarted = true;
+            }
+            if (frontend.stream) {
+              frontend.emit(res, chunk);
+              if (res.writableNeedDrain && !res.writableEnded && !res.destroyed) {
+                await new Promise<void>((resolve) => {
+                  const done = () => { res.off('drain', done); res.off('close', done); resolve(); };
+                  res.once('drain', done);
+                  res.once('close', done);
+                });
+              }
             }
           }
-        }
 
-        if (requestUsage.prompt || requestUsage.cached) {
-          this.scheduler.noteUsage(requestUsage.cached, requestUsage.prompt);
-        }
-        if (streamStarted) {
-          if (frontend.stream) frontend.finish(res, chunks);
-          else sendJson(res, 200, frontend.finalize(chunks));
-        } else {
-          sendJson(res, 502, frontend.errorBody(new Error('empty upstream response')).body);
-        }
-        this.scheduler.noteSuccess(account);
-        return { prompt: requestUsage.prompt, completion: requestUsage.completion };
-      } catch (err: any) {
-        const info = classify(err?.status || 0, '', err, !streamStarted);
-        attempts.push({ account, status: info.status, kind: info.kind, message: info.message });
-        if (info.kind !== 'client') this.onFailure(account, info.kind, model, info.retryAfterMs, info.reason);
-        lastErr = Object.assign(err, { status: err?.status || info.status, info });
-        log('warn', `attempt ${attempt + 1} failed account=${account.id} kind=${info.kind} started=${streamStarted}: ${info.message}`);
-        if (streamStarted) {
-          if (requestUsage.prompt || requestUsage.cached) this.scheduler.noteUsage(requestUsage.cached, requestUsage.prompt);
-          if (frontend.stream) frontend.streamError(res, err);
-          else if (!res.writableEnded) sendJson(res, frontend.errorBody(err).status, frontend.errorBody(err).body);
+          if (requestUsage.prompt || requestUsage.cached) {
+            this.scheduler.noteUsage(requestUsage.cached, requestUsage.prompt);
+          }
+          if (streamStarted) {
+            if (frontend.stream) frontend.finish(res, chunks);
+            else sendJson(res, 200, frontend.finalize(chunks));
+          } else {
+            sendJson(res, 502, frontend.errorBody(new Error('empty upstream response')).body);
+          }
+          this.scheduler.noteSuccess(account);
           return { prompt: requestUsage.prompt, completion: requestUsage.completion };
+        } catch (err: any) {
+          const info = classify(err?.status || 0, '', err, !streamStarted);
+          attempts.push({ account, status: info.status, kind: info.kind, message: info.message });
+          if (info.kind !== 'client') this.onFailure(account, info.kind, model, info.retryAfterMs, info.reason);
+          lastErr = Object.assign(err, { status: err?.status || info.status, info });
+          log('warn', `attempt ${attempt + 1} failed account=${account.id} kind=${info.kind} started=${streamStarted}: ${info.message}`);
+          if (streamStarted) {
+            if (requestUsage.prompt || requestUsage.cached) this.scheduler.noteUsage(requestUsage.cached, requestUsage.prompt);
+            if (frontend.stream) frontend.streamError(res, err);
+            else if (!res.writableEnded) sendJson(res, frontend.errorBody(err).status, frontend.errorBody(err).body);
+            return { prompt: requestUsage.prompt, completion: requestUsage.completion };
+          }
+          if (info.kind === 'client') { stopAll = true; break; }
+          if (!info.retryable || attempt === maxRetries) break;
+          await sleep(jitter(Math.min(this.cfg.scheduler.maxDelayMs, info.retryAfterMs || this.cfg.scheduler.baseDelayMs * 2 ** attempt)));
+        } finally {
+          this.scheduler.release(account);
         }
-        if (!info.retryable || attempt === maxRetries) break;
-        await sleep(jitter(Math.min(this.cfg.scheduler.maxDelayMs, info.retryAfterMs || this.cfg.scheduler.baseDelayMs * 2 ** attempt)));
-      } finally {
-        this.scheduler.release(account);
       }
+      if (stopAll) break;
     }
 
     const e = frontend.errorBody(lastErr || new Error('all accounts exhausted'));
-    log('error', `dispatch exhausted model=${model} attempts=${stableStringify(attempts.map((a) => ({ id: a.account.id, status: a.status, kind: a.kind })))}`);
+    log('error', `dispatch exhausted model=${primaryModel} attempts=${stableStringify(attempts.map((a) => ({ id: a.account.id, status: a.status, kind: a.kind })))}`);
     if (!res.writableEnded) {
       if (frontend.stream && res.headersSent) frontend.streamError(res, lastErr);
       else sendJson(res, e.status, e.body);

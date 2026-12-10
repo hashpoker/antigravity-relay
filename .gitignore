@@ -1,7 +1,9 @@
 .DS_Store
+.idea/
 node_modules/
 evidence/
 config/accounts.json
+config/accounts/
 config/local.json
 config/usage.json
 config/runtime-state.json

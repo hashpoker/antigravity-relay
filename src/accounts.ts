@@ -1,6 +1,6 @@
-import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fetchJson } from './net.ts';
 import { ROOT, log, now, sleep } from './util.ts';
 
@@ -74,10 +74,35 @@ export function loadAccounts(cfg: any): Account[] {
     const path = resolve(ROOT, cfg.accountsFile || 'config/accounts.json');
     if (existsSync(path)) {
       const parsed = JSON.parse(readFileSync(path, 'utf8'));
-      raw = Array.isArray(parsed) ? parsed : (parsed.accounts || []);
+      raw.push(...(Array.isArray(parsed) ? parsed : (parsed.accounts || [])));
+    }
+    const dir = resolve(ROOT, cfg.accountsDir || 'config/accounts');
+    if (existsSync(dir) && statSync(dir).isDirectory()) {
+      for (const name of readdirSync(dir).sort()) {
+        if (!name.endsWith('.json')) continue;
+        const fp = join(dir, name);
+        try {
+          const parsed = JSON.parse(readFileSync(fp, 'utf8'));
+          const stem = basename(name, '.json');
+          const entries = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.accounts) ? parsed.accounts : [parsed]);
+          for (const e of entries) {
+            if (e && typeof e === 'object') raw.push({ id: e.id || e.email || stem, ...e });
+          }
+        } catch (e: any) {
+          log('warn', `skipping unreadable account file ${name}: ${e.message}`);
+        }
+      }
     }
   }
-  return raw.map((r, i) => normalize(r, i, cfg)).filter((a) => a.refresh_token || a.access_token);
+  const seen = new Set<string>();
+  const out: Account[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const a = normalize(raw[i], i, cfg);
+    if ((!a.refresh_token && !a.access_token) || seen.has(a.id)) continue;
+    seen.add(a.id);
+    out.push(a);
+  }
+  return out;
 }
 
 function statePath(cfg: any): string {

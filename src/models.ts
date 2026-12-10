@@ -7,20 +7,33 @@ export type ModelRule = { match: string; target: string };
 export class ModelRouter {
   private aliases: Record<string, string> = {};
   private rules: Array<{ re: RegExp; target: string }> = [];
+  private fallbacks: Record<string, string[]> = {};
   private passthroughUnknown = true;
   private discovered = new Set<string>();
   private thinkingSuffixes: string[] = [];
 
   constructor(cfg: any) {
+    this.reload(cfg);
+  }
+
+  reload(cfg: any): void {
     const file = resolve(ROOT, cfg.modelsFile || 'config/models.json');
     const doc = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
     this.aliases = doc.aliases || {};
+    this.fallbacks = doc.fallbacks && typeof doc.fallbacks === 'object' ? doc.fallbacks : {};
     this.passthroughUnknown = doc.passthroughUnknown !== false;
     this.thinkingSuffixes = doc.thinkingSuffixes || [];
+    const nextRules: Array<{ re: RegExp; target: string }> = [];
     for (const r of (doc.rules || []) as ModelRule[]) {
-      try { this.rules.push({ re: new RegExp(r.match), target: r.target }); }
+      try { nextRules.push({ re: new RegExp(r.match), target: r.target }); }
       catch (e: any) { log('warn', `bad model rule ${r.match}: ${e.message}`); }
     }
+    this.rules = nextRules;
+  }
+
+  fallbacksFor(model: string): string[] {
+    const list = this.fallbacks[model];
+    return Array.isArray(list) ? list.filter((m) => typeof m === 'string' && m && m !== model) : [];
   }
 
   /** Resolve a client-facing model id. Returns null when unknown and passthrough is disabled. */

@@ -7,7 +7,8 @@ import { geminiRequest, geminiNonStream } from '../src/protocol/gemini.ts';
 import { buildEnvelope, computePrefixKey, computeSessionKey, computeRequestId, classify } from '../src/upstream.ts';
 import { Scheduler } from '../src/selector.ts';
 import { decodeProto, collectText } from '../src/protobuf.ts';
-import { loadRuntimeState, flushRuntimeState, ensureAccessToken, coolDown, type Account } from '../src/accounts.ts';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { loadRuntimeState, flushRuntimeState, ensureAccessToken, coolDown, loadAccounts, type Account } from '../src/accounts.ts';
 import { Dispatcher } from '../src/dispatch.ts';
 import { now } from '../src/util.ts';
 
@@ -240,6 +241,24 @@ console.log('\n[9] Runtime state persistence');
   fresh.refresh_token = 'new-refresh-token';
   const reloadedNew = disp.reloadAccounts([fresh]);
   ok('reload with new refresh_token clears revoked + cooldown', reloadedNew[0].refreshRevoked === false && reloadedNew[0].cooldownUntil === 0);
+
+  const tmpDir = '/tmp/agy-selfcheck-accounts';
+  rmSync(tmpDir, { recursive: true, force: true });
+  mkdirSync(tmpDir, { recursive: true });
+  writeFileSync(`${tmpDir}/acct-one.json`, JSON.stringify({ refresh_token: '1//one', proxy: 'http://127.0.0.1:8888' }));
+  writeFileSync(`${tmpDir}/acct-broken.json`, '{not-valid-json');
+  const prevEnv = process.env.AGY_ACCOUNTS_JSON;
+  delete process.env.AGY_ACCOUNTS_JSON;
+  const loadedDir = loadAccounts({ ...cfg, accountsFile: '/tmp/agy-nonexistent.json', accountsDir: tmpDir });
+  if (prevEnv !== undefined) process.env.AGY_ACCOUNTS_JSON = prevEnv;
+  rmSync(tmpDir, { recursive: true, force: true });
+  ok('accountsDir loads per-file JSON and skips malformed files', loadedDir.length === 1 && loadedDir[0].id === 'acct-one' && loadedDir[0].proxy === 'http://127.0.0.1:8888');
+
+  const tmpModels = '/tmp/agy-selfcheck-models.json';
+  writeFileSync(tmpModels, JSON.stringify({ aliases: {}, rules: [], fallbacks: { 'gemini-3.1-pro-high': ['gemini-3.1-pro-low', 'gemini-2.5-pro'] } }));
+  const fbRouter = new ModelRouter({ modelsFile: tmpModels });
+  rmSync(tmpModels, { force: true });
+  ok('ModelRouter.fallbacksFor reads configured fallback chain', fbRouter.fallbacksFor('gemini-3.1-pro-high').join(',') === 'gemini-3.1-pro-low,gemini-2.5-pro' && fbRouter.fallbacksFor('other').length === 0);
 }
 
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);

@@ -1,5 +1,7 @@
 import http from 'node:http';
-import { loadConfig, loadJson, readBody, sendJson, log, deterministicId, HttpError, stableStringify, now } from './util.ts';
+import { existsSync, watch, type FSWatcher } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
+import { ROOT, loadConfig, loadJson, readBody, sendJson, log, deterministicId, HttpError, stableStringify, now } from './util.ts';
 import { loadAccounts, accountSnapshot, loadRuntimeState, flushRuntimeState } from './accounts.ts';
 import { Scheduler } from './selector.ts';
 import { ModelRouter } from './models.ts';
@@ -21,12 +23,48 @@ const keystore = new KeyStore(cfg);
 
 function reloadAll(): { accounts: number; keys: number } {
   const nextCfg = loadConfig();
-  const nextAccounts = dispatcher.reloadAccounts(loadAccounts(nextCfg));
+  const parsedAccounts = loadAccounts(nextCfg);
+  router.reload(nextCfg);
+  const nextAccounts = dispatcher.reloadAccounts(parsedAccounts);
   loadRuntimeState(nextCfg, nextAccounts);
   accounts = nextAccounts;
   const keyCount = keystore.reload(nextCfg);
   log('info', `reloaded config: accounts=${accounts.length} keys=${keyCount}`);
   return { accounts: accounts.length, keys: keyCount };
+}
+
+function startConfigWatchers(): FSWatcher[] {
+  if (process.env.AGY_NO_WATCH === '1' || cfg.watchConfig === false) return [];
+  const watchers: FSWatcher[] = [];
+  let timer: NodeJS.Timeout | undefined;
+  const schedule = (label: string) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = undefined;
+      try { reloadAll(); }
+      catch (e: any) { log('warn', `auto-reload skipped (${label}): ${e.message}`); }
+    }, 500);
+    timer.unref?.();
+  };
+  const cfgDir = dirname(resolve(ROOT, cfg.accountsFile || 'config/accounts.json'));
+  const watchedNames = new Set([basename(cfg.accountsFile || 'accounts.json'), basename(cfg.modelsFile || 'models.json'), 'local.json']);
+  if (existsSync(cfgDir)) {
+    try {
+      watchers.push(watch(cfgDir, { persistent: false }, (_ev, name) => {
+        if (name && watchedNames.has(String(name))) schedule(String(name));
+      }));
+    } catch { /* watching is best-effort */ }
+  }
+  const acctDir = resolve(ROOT, cfg.accountsDir || 'config/accounts');
+  if (existsSync(acctDir)) {
+    try {
+      watchers.push(watch(acctDir, { persistent: false }, (_ev, name) => {
+        const s = String(name || '');
+        if (s.endsWith('.json') && !s.endsWith('.tmp')) schedule(`accounts/${s}`);
+      }));
+    } catch { /* watching is best-effort */ }
+  }
+  return watchers;
 }
 
 function cors(res: any): void {
@@ -214,7 +252,7 @@ async function route(req: any, res: any): Promise<void> {
     if (denial) { sendDenial(res, denial); return; }
     await resolveRemoteMedia(request);
     const frontend = makeFrontend('responses', body, mapped, stream);
-    await withUsage(apiKey, () => dispatcher.handle({ frontend, request, sessionHeader: String(req.headers['x-session-id'] || body.user || ''), res, signal: ac.signal }));
+    await withUsage(apiKey, () => dispatcher.handle({ frontend, request, fallbackModels: router.fallbacksFor(mapped), sessionHeader: String(req.headers['x-session-id'] || body.user || ''), res, signal: ac.signal }));
     return;
   }
 
@@ -227,7 +265,7 @@ async function route(req: any, res: any): Promise<void> {
     if (denial) { sendDenial(res, denial); return; }
     await resolveRemoteMedia(request);
     const frontend = makeFrontend('openai', body, mapped, stream);
-    await withUsage(apiKey, () => dispatcher.handle({ frontend, request, sessionHeader: String(req.headers['x-session-id'] || body.user || ''), res, signal: ac.signal }));
+    await withUsage(apiKey, () => dispatcher.handle({ frontend, request, fallbackModels: router.fallbacksFor(mapped), sessionHeader: String(req.headers['x-session-id'] || body.user || ''), res, signal: ac.signal }));
     return;
   }
 
@@ -244,7 +282,7 @@ async function route(req: any, res: any): Promise<void> {
     if (denial) { sendDenial(res, denial); return; }
     await resolveRemoteMedia(request);
     const frontend = makeFrontend('claude', body, mapped, stream);
-    await withUsage(apiKey, () => dispatcher.handle({ frontend, request, sessionHeader: String(req.headers['x-session-id'] || body.metadata?.user_id || ''), res, signal: ac.signal }));
+    await withUsage(apiKey, () => dispatcher.handle({ frontend, request, fallbackModels: router.fallbacksFor(mapped), sessionHeader: String(req.headers['x-session-id'] || body.metadata?.user_id || ''), res, signal: ac.signal }));
     return;
   }
 
@@ -260,7 +298,7 @@ async function route(req: any, res: any): Promise<void> {
     const denial = keystore.enter(apiKey);
     if (denial) { sendDenial(res, denial); return; }
     const frontend = makeFrontend('gemini', body, mapped, stream);
-    await withUsage(apiKey, () => dispatcher.handle({ frontend, request, sessionHeader: String(req.headers['x-session-id'] || ''), res, signal: ac.signal }));
+    await withUsage(apiKey, () => dispatcher.handle({ frontend, request, fallbackModels: router.fallbacksFor(mapped), sessionHeader: String(req.headers['x-session-id'] || ''), res, signal: ac.signal }));
     return;
   }
 
@@ -288,6 +326,14 @@ server.listen(cfg.port, cfg.host, () => {
   if (!accounts.length) log('warn', 'no accounts configured: fill config/accounts.json or set AGY_ACCOUNTS_JSON');
 });
 
+const watchers = startConfigWatchers();
+const shutdown = () => {
+  for (const w of watchers) try { w.close(); } catch { /* ignore */ }
+  keystore.flush();
+  flushRuntimeState(cfg, accounts);
+  server.close(() => process.exit(0));
+};
+
 process.on('SIGHUP', () => { try { reloadAll(); } catch (e: any) { log('error', `SIGHUP reload failed: ${e.message}`); } });
-process.on('SIGINT', () => { keystore.flush(); flushRuntimeState(cfg, accounts); server.close(() => process.exit(0)); });
-process.on('SIGTERM', () => { keystore.flush(); flushRuntimeState(cfg, accounts); server.close(() => process.exit(0)); });
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
