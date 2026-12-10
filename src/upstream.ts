@@ -25,9 +25,11 @@ export type UpstreamCall = {
 };
 
 export type ErrorKind = '401' | '403' | '429' | '5xx' | 'network' | 'client' | 'stream';
+export type RateLimitReason = 'quota' | 'rate' | 'capacity';
 
 export type Classified = {
   kind: ErrorKind;
+  reason?: RateLimitReason;
   retryable: boolean;
   message: string;
   status: number;
@@ -36,19 +38,35 @@ export type Classified = {
 };
 
 export function classify(status: number, raw: string, err?: any, beforeOutput = true): Classified {
-  const msg = (err?.message || raw || '').slice(0, 400);
+  const full = String(err?.message || raw || '');
+  const msg = full.slice(0, 400);
   let kind: ErrorKind = 'client';
+  let reason: RateLimitReason | undefined;
   let retryable = false;
-  if (status === 429 || /RESOURCE_EXHAUSTED|quota|rate.?limit|too many requests/i.test(msg)) { kind = '429'; retryable = true; }
+  if (status === 429 || /RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|RATE_LIMIT_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|quota|rate.?limit|too many requests/i.test(full)) {
+    kind = '429';
+    retryable = true;
+    if (/MODEL_CAPACITY_EXHAUSTED|capacity|overloaded/i.test(full)) reason = 'capacity';
+    else if (/QUOTA_EXHAUSTED|quotaReset|daily.?quota|insufficient.?quota/i.test(full)) reason = 'quota';
+    else reason = 'rate';
+  }
   else if (status === 401 || /UNAUTHENTICATED|invalid_grant|token.?expired/i.test(msg)) { kind = '401'; retryable = true; }
   else if (status === 403 || /PERMISSION_DENIED|forbidden|not eligible|403/i.test(msg)) { kind = '403'; retryable = true; }
   else if (status >= 500 || status === 0) { kind = status === 0 ? 'network' : '5xx'; retryable = true; }
   else if (/timeout|ECONN|socket|aborted|fetch failed|EOF|TLS/i.test(msg)) { kind = 'network'; retryable = true; }
   let retryAfterMs: number | undefined;
-  const m = msg.match(/retry(?:After| in)?[^\d]{0,20}(\d+)\s*(s|sec|ms)?/i);
-  if (m) retryAfterMs = Math.min(120000, Number(m[1]) * (m[2] === 'ms' ? 1 : 1000));
+  const delayMatch = full.match(/"(?:retryDelay|quotaResetDelay)"\s*:\s*"(\d+(?:\.\d+)?)(ms|s|m|h)?"/i)
+    || msg.match(/retry(?:After| in)?[^\d]{0,20}(\d+(?:\.\d+)?)\s*(ms|s|sec|m|min)?/i);
+  if (delayMatch) {
+    const n = Number(delayMatch[1]);
+    const unit = (delayMatch[2] || 's').toLowerCase();
+    const mult = unit === 'ms' ? 1 : (unit === 'm' || unit === 'min' ? 60_000 : unit === 'h' ? 3_600_000 : 1000);
+    const cap = reason === 'quota' ? 1_800_000 : 120_000;
+    retryAfterMs = Math.min(cap, Math.round(n * mult));
+  }
   return {
     kind,
+    reason,
     retryable: retryable && beforeOutput,
     message: msg,
     status,

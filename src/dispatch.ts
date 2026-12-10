@@ -112,6 +112,7 @@ export class Dispatcher {
   async handle(input: DispatchInput): Promise<{ prompt: number; completion: number }> {
     const { frontend, request, res } = input;
     const model = frontend.model;
+    if (model && !res.headersSent) res.setHeader('x-mapped-model', model);
     const sessionKey = computeSessionKey(request, model, this.cfg, input.sessionHeader);
     const prefixKey = computePrefixKey(request, model, this.cfg);
     // Inject sessionId once, before serializing (mirrors buildEnvelope, which
@@ -190,7 +191,7 @@ export class Dispatcher {
           const raw = await response.text().catch(() => '');
           const info = classify(response.status, raw, undefined, true);
           attempts.push({ account, status: response.status, kind: info.kind, message: info.message });
-          if (info.kind !== 'client') this.onFailure(account, info.kind, model, info.retryAfterMs);
+          if (info.kind !== 'client') this.onFailure(account, info.kind, model, info.retryAfterMs, info.reason);
           lastErr = Object.assign(new Error(`upstream ${response.status}: ${info.message}`), { status: response.status, info });
           if (!info.retryable || attempt === maxRetries) break;
           await sleep(jitter(Math.min(this.cfg.scheduler.maxDelayMs, info.retryAfterMs || this.cfg.scheduler.baseDelayMs * 2 ** attempt)));
@@ -237,7 +238,7 @@ export class Dispatcher {
       } catch (err: any) {
         const info = classify(err?.status || 0, '', err, !streamStarted);
         attempts.push({ account, status: info.status, kind: info.kind, message: info.message });
-        if (info.kind !== 'client') this.onFailure(account, info.kind, model, info.retryAfterMs);
+        if (info.kind !== 'client') this.onFailure(account, info.kind, model, info.retryAfterMs, info.reason);
         lastErr = Object.assign(err, { status: err?.status || info.status, info });
         log('warn', `attempt ${attempt + 1} failed account=${account.id} kind=${info.kind} started=${streamStarted}: ${info.message}`);
         if (streamStarted) {
@@ -262,10 +263,23 @@ export class Dispatcher {
     return { prompt: 0, completion: 0 };
   }
 
-  private onFailure(account: Account, kind: string, model: string, retryAfterMs?: number): void {
-    this.scheduler.noteFailure(account);
-    coolDown(account, kind, this.cfg, model);
-    if (retryAfterMs) account.cooldownUntil = Math.max(account.cooldownUntil, now() + retryAfterMs);
+  private onFailure(account: Account, kind: string, model: string, retryAfterMs?: number, reason?: string): void {
+    const t = now();
+    const dedupeMs = this.cfg.scheduler?.failDedupeMs ?? 3000;
+    const key = `${model || '*'}:${kind}:${reason || ''}`;
+    const last = account.lastFailWindow?.[key] || 0;
+    if (dedupeMs > 0 && t - last < dedupeMs) {
+      // Deduplicate concurrent burst failures on the same (account, model, kind)
+      if (retryAfterMs) {
+        if (model && (reason === 'quota' || reason === 'capacity')) account.modelCooldown[model] = Math.max(account.modelCooldown[model] || 0, t + retryAfterMs);
+        else account.cooldownUntil = Math.max(account.cooldownUntil, t + retryAfterMs);
+      }
+      return;
+    }
+    account.lastFailWindow ||= {};
+    account.lastFailWindow[key] = t;
+    if (reason !== 'capacity') this.scheduler.noteFailure(account);
+    coolDown(account, kind, this.cfg, model, reason, retryAfterMs);
     scheduleStateSave(this.cfg, this.accounts);
   }
 

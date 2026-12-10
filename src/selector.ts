@@ -60,6 +60,8 @@ export class Scheduler {
     const cap = a.maxConcurrency ?? this.config?.scheduler?.maxConcurrencyPerAccount ?? 2;
     if (a.inFlight >= cap) return false;
     if (a.modelCooldown?.[ctx.model] > now()) return false;
+    const floor = this.config?.scheduler?.quotaFloorPct ?? 5;
+    if (floor > 0 && a.quotaRemaining !== undefined && a.quotaRemaining <= floor) return false;
     return true;
   }
 
@@ -89,13 +91,14 @@ export class Scheduler {
     return best;
   }
 
-  /** Relax concurrency/health filters when every account is busy; caller applies a short wait. */
+  /** Relax concurrency/quota-floor filters when every account is busy; caller applies a short wait. */
   pickRelaxed(ctx: SelectContext): Account | null {
     const normal = this.pick(ctx);
     if (normal) return normal;
-    const relaxed = this.accounts.filter((a) => a.enabled && !a.refreshRevoked && !ctx.exclude?.has(a.id) && a.cooldownUntil <= now());
+    const t = now();
+    const relaxed = this.accounts.filter((a) => a.enabled && !a.refreshRevoked && !ctx.exclude?.has(a.id) && a.cooldownUntil <= t && (a.modelCooldown?.[ctx.model] || 0) <= t);
     if (!relaxed.length) return null;
-    relaxed.sort((x, y) => x.inFlight - y.inFlight || x.consecutiveErrors - y.consecutiveErrors);
+    relaxed.sort((x, y) => x.inFlight - y.inFlight || (y.quotaRemaining ?? 100) - (x.quotaRemaining ?? 100) || x.consecutiveErrors - y.consecutiveErrors);
     return relaxed[0];
   }
 

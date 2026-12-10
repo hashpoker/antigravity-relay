@@ -158,6 +158,7 @@ async function main(): Promise<void> {
     ok('openai text + usage', oaiJson?.choices?.[0]?.message?.content === 'MOCK-OK' && oaiJson?.usage?.prompt_tokens === 100);
     ok('cached tokens surfaced', oaiJson?.usage?.prompt_tokens_details?.cached_tokens === 60);
     ok('model alias mapped upstream', seen[0]?.body?.model === 'gemini-3-flash');
+    ok('x-mapped-model diagnostic header present', oai.headers.get('x-mapped-model') === 'gemini-3-flash');
     ok('fingerprint headers present', seen[0]?.ua?.startsWith('antigravity/') && seen[0]?.auth?.startsWith('Bearer tok-'));
 
     // --- OpenAI stream ---

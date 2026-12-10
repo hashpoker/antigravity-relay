@@ -33,6 +33,8 @@ export type Account = {
   refreshFailures?: number;
   /** refresh token proven revoked: skip token refreshes until reload */
   refreshRevoked?: boolean;
+  /** per-(model,kind) timestamps for concurrent failure deduplication */
+  lastFailWindow?: Record<string, number>;
 };
 
 function normalize(raw: any, index: number, cfg: any): Account {
@@ -310,15 +312,35 @@ function extractQuota(data: any): number | undefined {
   return undefined;
 }
 
-export function coolDown(a: Account, kind: string, cfg: any, model?: string): void {
+export function coolDown(a: Account, kind: string, cfg: any, model?: string, reason?: string, retryAfterMs?: number): void {
   const table = cfg.scheduler?.cooldownMs || {};
+  const t = now();
+  if (kind === '429' && reason === 'capacity') {
+    const ms = Math.max(retryAfterMs || 0, Number(table.capacity ?? 8000));
+    const until = t + ms;
+    if (model) a.modelCooldown[model] = Math.max(a.modelCooldown[model] || 0, until);
+    else a.cooldownUntil = Math.max(a.cooldownUntil, until);
+    a.lastError = '429:capacity';
+    log('warn', `cooldown ${a.id} kind=429:capacity ${ms}ms model=${model || '-'}`);
+    return;
+  }
+  if (kind === '429' && reason === 'quota') {
+    const ms = Math.max(retryAfterMs || 0, Number(table.quota ?? 900_000));
+    const until = t + ms;
+    if (model) a.modelCooldown[model] = Math.max(a.modelCooldown[model] || 0, until);
+    else a.cooldownUntil = Math.max(a.cooldownUntil, until);
+    a.lastError = '429:quota';
+    log('warn', `cooldown ${a.id} kind=429:quota ${ms}ms model=${model || '-'}`);
+    return;
+  }
   const ms = Number(table[kind] ?? table['5xx'] ?? 15000);
   const factor = Math.min(8, 1 + a.consecutiveErrors);
-  const until = now() + Math.round(ms * factor);
+  const dur = Math.max(retryAfterMs || 0, Math.round(ms * factor));
+  const until = t + dur;
   a.cooldownUntil = Math.max(a.cooldownUntil, until);
-  if (model && (kind === '429' || kind === '403')) a.modelCooldown[model] = until;
-  a.lastError = kind;
-  log('warn', `cooldown ${a.id} kind=${kind} ${Math.round(ms * factor)}ms model=${model || '-'}`);
+  if (model && (kind === '429' || kind === '403')) a.modelCooldown[model] = Math.max(a.modelCooldown[model] || 0, until);
+  a.lastError = reason ? `${kind}:${reason}` : kind;
+  log('warn', `cooldown ${a.id} kind=${a.lastError} ${dur}ms model=${model || '-'}`);
 }
 
 export function accountSnapshot(accounts: Account[]): any[] {

@@ -32,6 +32,7 @@ function reloadAll(): { accounts: number; keys: number } {
 function cors(res: any): void {
   res.setHeader('access-control-allow-origin', '*');
   res.setHeader('access-control-allow-headers', 'authorization, content-type, x-api-key, x-goog-api-key, anthropic-version, x-session-id, x-request-id');
+  res.setHeader('access-control-expose-headers', 'x-mapped-model, retry-after');
   res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
 }
 
