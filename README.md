@@ -124,6 +124,32 @@ npm start
 | GET | `/metrics` `/accounts` `/affinity` `/keys` | 状态、缓存命中率、账号冷却、选号排序、key 用量（需 `admin: true`） |
 | POST | `/reload` | 原地热加载账号、模型映射与 key，不断开在途流（需 `admin: true`，也支持 `SIGHUP` 与文件变更自动热加载） |
 
+## 客户端接入
+
+服务地址默认 `http://127.0.0.1:8080`。未配置 `apiKeys` 时 key 可填任意非空值；配置后填你的 key（支持 `Authorization: Bearer`、`x-api-key`、`x-goog-api-key`、`?key=`）。模型名可用 `config/models.json` 的别名，或 `GET /v1/models` 列出的真实模型名。多轮对话建议带 `x-session-id` 请求头，同一会话会固定到同一账号以提高缓存命中。
+
+| 协议 | Base URL | 常见 SDK 环境变量 |
+|---|---|---|
+| OpenAI（Chat / Responses） | `http://127.0.0.1:8080/v1` | `OPENAI_BASE_URL`、`OPENAI_API_KEY` |
+| Anthropic Messages | `http://127.0.0.1:8080`（SDK 自动拼 `/v1/messages`） | `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_KEY` |
+| Gemini 原生 | `http://127.0.0.1:8080`（SDK 自动拼 `/v1beta/models/...`） | 按 SDK 设置 base URL / endpoint，key 走 `x-goog-api-key` 或 `?key=` |
+
+```bash
+# OpenAI Chat
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Authorization: Bearer sk-xxx' -H 'content-type: application/json' \
+  -d '{"model":"gemini-3-flash","messages":[{"role":"user","content":"hi"}],"stream":true}'
+
+# Anthropic Messages
+curl http://127.0.0.1:8080/v1/messages -H 'x-api-key: sk-xxx' -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json' \
+  -d '{"model":"gemini-3-flash","max_tokens":256,"messages":[{"role":"user","content":"hi"}]}'
+
+# Gemini 原生
+curl 'http://127.0.0.1:8080/v1beta/models/gemini-3-flash:generateContent?key=sk-xxx' -H 'content-type: application/json' \
+  -d '{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}'
+```
+
+接入前请先读末尾「风险」一节：用这个中转接任何客户端都属于同一类条款风险。
+
 ## 透传边界
 
 - **Gemini 原生端点**：客户端 body 直接作为 `envelope.request`，对象引用都不换，字段一个不删。`selfcheck` 与 `e2e` 都验证了 `maxOutputTokens`、`safetySettings`、`parametersJsonSchema.$schema`、自定义字段原样到达上游。
