@@ -26,14 +26,12 @@
     "userAgent": "antigravity/2.8.1 darwin/arm64",
     "tokenUrl": "http://127.0.0.1:18080/token",
     "firstByteTimeoutMs": 8000,
-    "idleTimeoutMs": 8000,
-    "totalTimeoutMs": 20000
+    "idleTimeoutMs": 8000
   },
   "cache": {
     "prefixMessages": 2,
     "stickyTtlMs": 1800000,
-    "quotaRefreshMs": 0,
-    "modelsRefreshMs": 0
+    "quotaRefreshMs": 0
   },
   "scheduler": {
     "maxConcurrencyPerAccount": 2,

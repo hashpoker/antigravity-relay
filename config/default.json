@@ -19,12 +19,10 @@
       "pluginType": "GEMINI"
     },
     "firstByteTimeoutMs": 180000,
-    "idleTimeoutMs": 300000,
-    "totalTimeoutMs": 900000
+    "idleTimeoutMs": 300000
   },
 
   "fingerprint": {
-    "stablePerAccount": true,
     "injectSessionId": true,
     "reuseRequestIdOnRetry": true,
     "strictPassthrough": false
@@ -33,8 +31,7 @@
   "cache": {
     "prefixMessages": 2,
     "stickyTtlMs": 1800000,
-    "quotaRefreshMs": 300000,
-    "modelsRefreshMs": 3600000
+    "quotaRefreshMs": 300000
   },
 
   "scheduler": {

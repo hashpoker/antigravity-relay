@@ -21,7 +21,7 @@ import { join, basename, resolve } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { decodeProto, collectText, describe } from '../src/protobuf.ts';
-import { ROOT } from '../src/util.ts';
+import { ROOT, loadConfig } from '../src/util.ts';
 
 const HOME = homedir();
 const CONV_DIR = join(HOME, '.gemini', 'antigravity', 'conversations');
@@ -117,6 +117,7 @@ function listDbs(): string[] {
 function protocolFingerprint(): any {
   const endpoints = new Set<string>();
   const hosts = new Set<string>();
+  const userAgents = new Set<string>();
   if (existsSync(LOG_DIR)) {
     for (const f of readdirSync(LOG_DIR)) {
       if (!f.endsWith('.log')) continue;
@@ -126,6 +127,7 @@ function protocolFingerprint(): any {
         hosts.add(m[1]);
         endpoints.add(m[2].split('?')[0]);
       }
+      for (const m of text.matchAll(/\bantigravity\/\d+\.\d+\.\d+(?: [a-z]+\/[a-z0-9_]+)?/g)) userAgents.add(m[0]);
     }
   }
   return {
@@ -133,8 +135,27 @@ function protocolFingerprint(): any {
     capturedAt: new Date().toISOString(),
     hosts: [...hosts].sort(),
     v1internalMethods: [...endpoints].sort(),
-    note: 'Only URLs are collected. No Authorization headers, cookies or tokens are copied.',
+    userAgentsInLogs: [...userAgents].sort(),
+    installedClients: installedClients(),
+    configuredUserAgent: loadConfig().upstream?.userAgent ?? null,
+    note: 'Only URLs, UA strings and app versions are collected. No Authorization headers, cookies or tokens are copied. Update upstream.userAgent in config/local.json by hand after comparing.',
   };
+}
+
+/** Installed desktop client versions, for comparing against configuredUserAgent by hand. */
+// shortcut: macOS /Applications only; add Linux/Windows install paths if research moves there
+function installedClients(): Array<{ app: string; version: string }> {
+  const out: Array<{ app: string; version: string }> = [];
+  const dir = '/Applications';
+  if (!existsSync(dir)) return out;
+  for (const app of readdirSync(dir).filter((f) => /^Antigravity.*\.app$/.test(f))) {
+    try {
+      const plist = readFileSync(join(dir, app, 'Contents', 'Info.plist'), 'utf8');
+      const v = plist.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/)?.[1];
+      if (v) out.push({ app, version: v });
+    } catch { /* unreadable or binary plist */ }
+  }
+  return out;
 }
 
 function main(): void {
@@ -196,10 +217,12 @@ function main(): void {
     ``,
   ].join('\n'));
 
-  writeFileSync(join(outDir, 'protocol-fingerprint.json'), JSON.stringify(protocolFingerprint(), null, 2));
+  const fp = protocolFingerprint();
+  writeFileSync(join(outDir, 'protocol-fingerprint.json'), JSON.stringify(fp, null, 2));
 
   console.log(`unpacked ${unpacked.length} conversation(s)`);
   console.log(`primary: ${primary.id} steps=${primary.steps.length} aiReplies=${primary.aiReplies.length} chars=${aiOnly.length}`);
+  console.log(`ua: configured="${fp.configuredUserAgent}" installed=${fp.installedClients.map((c: any) => `${c.app}@${c.version}`).join(', ') || 'none'} inLogs=${fp.userAgentsInLogs.length}`);
   console.log(`out: ${outDir}`);
 }
 

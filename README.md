@@ -16,7 +16,7 @@
 | `evidence/ai-reply.png` | 解包出的 **AI 完整回复截图**（长图，未截断） |
 | `evidence/ai-reply.md` | 同一份回复的纯文本 |
 | `evidence/conversation.json` | protobuf 字段树、step 类型、文本命中路径、会话索引 |
-| `evidence/protocol-fingerprint.json` | 客户端日志里出现过的 `v1internal:*` 端点全集（只有 URL，无 token） |
+| `evidence/protocol-fingerprint.json` | 客户端日志里出现过的 `v1internal:*` 端点全集、日志中的 UA 字符串、本机已安装客户端版本与当前配置的 `upstream.userAgent`（便于手动对照更新，无 token） |
 
 对话本体在 `~/.gemini/antigravity/conversations/<uuid>.db` 的 `steps.step_payload`，是 protobuf，客户端不提供 `.proto`。`src/protobuf.ts` 直接按 wire format 解码（varint / length-delimited / group / 递归探测嵌套 message），`tools/unpack.ts` 把 AI 侧正文（`f20.f1`）、思考（`f20.f3`）抽出来，`f20.f8` 是重复渲染会去重。用户消息在 `f19.*`，不导出。
 
@@ -54,6 +54,7 @@ npm start
 - 只填 `access_token` 也能用（会过期），此时**不需要** `refresh_token`，也不需要 OAuth client 凭据。
 - 用 `refresh_token` 时必须提供 client 凭据，三处任选：单账号的 `client_id` / `client_secret`、`config/local.json` 的 `upstream.clientId` / `clientSecret`、或环境变量 `AGY_CLIENT_ID` / `AGY_CLIENT_SECRET`。
 - `config/accounts.json` 与 `config/accounts/` 均被 `.gitignore` 排除，不会误提交凭据；修改上述文件或 `config/models.json`、`config/local.json` 时默认 500ms 防抖自动热加载（设 `AGY_NO_WATCH=1` 可关闭）。
+- 配置分层：`config/default.json`（默认值）→ `config/local.json` → `AGY_CONFIG` 指向的文件，后者覆盖前者；`upstream`、`scheduler` 等配置块按字段合并，数组（如 `baseUrls`、`apiKeys`）与普通值整体替换。例如只改 UA：`config/local.json` 写 `{"upstream":{"userAgent":"antigravity/x.y.z darwin/arm64"}}`，可先用 `npm run unpack` 对照本机客户端版本。
 
 `npm run login` 会一并写入首次换到的 `access_token` / `expiry` 和该账号的 `client_id` / `client_secret`，首个请求无需立刻再刷 token；重复运行按 email / refresh_token 去重更新，不覆盖其它账号。输出文件 mode 0600、`config/accounts.json` 已被 `.gitignore` 排除，全程不打印 code / token / secret，邮箱脱敏显示。
 
@@ -133,9 +134,9 @@ npm start
 
 1. **指纹稳定**：每个账号固定 `User-Agent` / client metadata / `projectId`；`loadCodeAssist`、`fetchAvailableModels`、配额查询全部缓存，低频调用；不随机化任何请求字段，不伪装多个客户端。
 2. **字节稳定**：`JSON.stringify` 保序；`requestId` 由会话 + 请求内容哈希推导，重试复用同一个；`sessionId` 由会话 key 推导。上游看到的重试请求与首次请求**字节完全一致**（e2e 有断言）。
-3. **缓存命中率**：会话 key = 模型 + systemInstruction + 前 N 条 contents 的稳定哈希；同一会话用 rendezvous hashing 固定到同一账号，前缀最近命中的账号加权；同一会话的请求串行化，避免并发把前缀打散。`/metrics` 同时给出粘性命中数与上游真实 `cachedContentTokenCount / promptTokenCount` 命中率。
+3. **缓存命中率**：会话 key = 模型 + systemInstruction + 前 N 条 contents 的稳定哈希；同一会话用 rendezvous hashing 固定到同一账号（哈希不含账号总数，加减一个号只迁移约 1/N 的会话），前缀最近命中的账号加权；同一会话的请求串行化，避免并发把前缀打散。`/metrics` 同时给出粘性命中数与上游真实 `cachedContentTokenCount / promptTokenCount` 命中率。
 4. **并发选号**：按「会话亲和 > 前缀局部性 > 当前 inFlight / 上限 > 剩余配额 > 历史错误」打分；每账号有并发上限、配额保护底线（剩余配额 ≤ 5% 时常规选号避开，全池紧张才兜底）、按模型冷却、熔断；不同会话自然分散到不同号。响应头附带 `x-mapped-model` 方便排障。
-5. **异常换号重试**：`429` 按原因细分处理——`QUOTA_EXHAUSTED` 给该模型打长冷却（15 分钟或按 `retryDelay`）、`MODEL_CAPACITY_EXHAUSTED` 给该模型打 8 秒短冷却且不扣账号错误数、`RATE_LIMIT_EXCEEDED` 走常规退避，同一 `(账号, 模型, 错误)` 3 秒内并发失败自动去重；401 先强制刷新 token 再换号，连续 3 次 `invalid_grant` 自动标记 `refreshRevoked`（`/accounts` 可见，调度直接跳过，换新 `refresh_token` 后重载自动解除）；4xx 客户端错误不重试也不冷却账号。**首块屏障**：收到第一个有效 chunk 之前不向客户端写任何字节，所以首块前失败可无损换号；一旦已输出则不重放，避免重复内容/重复计费。
+5. **异常换号重试**：`429` 按原因细分处理——`QUOTA_EXHAUSTED` 给该模型打长冷却（15 分钟或按 `retryDelay`）、`MODEL_CAPACITY_EXHAUSTED` 给该模型打 8 秒短冷却且不扣账号错误数、`RATE_LIMIT_EXCEEDED` 走常规退避；429 / 401 / 403 这类账号级错误在池里还有可用号时立即换号不等待，5xx / 网络错误或全池不可用才退避；客户端已断开（含在会话锁里排队时）不再请求上游，同一 `(账号, 模型, 错误)` 3 秒内并发失败自动去重；401 先强制刷新 token 再换号，连续 3 次 `invalid_grant` 自动标记 `refreshRevoked`（`/accounts` 可见，调度直接跳过，换新 `refresh_token` 后重载自动解除）；4xx 客户端错误不重试也不冷却账号。**首块屏障**：收到第一个有效 chunk 之前不向客户端写任何字节，所以首块前失败可无损换号；一旦已输出则不重放，避免重复内容/重复计费。
 6. **Claude Code 兼容**：thinking signature 与 `thoughtSignature` 双向搬运 + LRU 缓存回放，历史里缺 signature 的 `tool_use` 也能补上。
 
 ## 模型映射
@@ -157,7 +158,7 @@ AGY_BENCH_BASE=http://127.0.0.1:8080 npm run bench
 ## 验证
 
 ```bash
-npm run selfcheck          # 72/72：协议字段、透传、指纹稳定性、调度、持久化、熔断、多文件账号、降级链、protobuf
+npm run selfcheck          # 83/83：协议字段、透传、指纹稳定性、调度、持久化、熔断、多文件账号、降级链、protobuf
 npm run e2e                # 36/36：本地 mock 上游，三协议 + /v1/responses + 流式 + 换号 + 鉴权/热加载/响应头
 npm run login -- --check   # 取号工具离线自检：跨平台凭据发现、回调端口兜底、路径/忽略规则
 npm run unpack             # 解包真实对话（--id / --db / --all）

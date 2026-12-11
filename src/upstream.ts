@@ -43,7 +43,8 @@ export function classify(status: number, raw: string, err?: any, beforeOutput = 
   let kind: ErrorKind = 'client';
   let reason: RateLimitReason | undefined;
   let retryable = false;
-  if (status === 429 || /RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|RATE_LIMIT_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|quota|rate.?limit|too many requests/i.test(full)) {
+  // body match uses upstream status enums only: bare "quota"/"rate limit" prose in a 400 must stay a client error
+  if (status === 429 || /RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|RATE_LIMIT_EXCEEDED|MODEL_CAPACITY_EXHAUSTED|too many requests/i.test(full)) {
     kind = '429';
     retryable = true;
     if (/MODEL_CAPACITY_EXHAUSTED|capacity|overloaded/i.test(full)) reason = 'capacity';
@@ -51,7 +52,7 @@ export function classify(status: number, raw: string, err?: any, beforeOutput = 
     else reason = 'rate';
   }
   else if (status === 401 || /UNAUTHENTICATED|invalid_grant|token.?expired/i.test(msg)) { kind = '401'; retryable = true; }
-  else if (status === 403 || /PERMISSION_DENIED|forbidden|not eligible|403/i.test(msg)) { kind = '403'; retryable = true; }
+  else if (status === 403 || /PERMISSION_DENIED|forbidden|not eligible/i.test(msg)) { kind = '403'; retryable = true; }
   else if (status >= 500 || status === 0) { kind = status === 0 ? 'network' : '5xx'; retryable = true; }
   else if (/timeout|ECONN|socket|aborted|fetch failed|EOF|TLS/i.test(msg)) { kind = 'network'; retryable = true; }
   let retryAfterMs: number | undefined;

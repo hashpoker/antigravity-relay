@@ -15,18 +15,21 @@ export function loadJson<T = Json>(rel: string, fallback?: T): T {
   return JSON.parse(readFileSync(p, 'utf8')) as T;
 }
 
-/** shallow-merge overlay files / env, keeping the checked-in defaults authoritative */
-export function loadConfig(): Json {
-  const base = loadJson<Json>('config/default.json');
-  const local = loadJson<Json>('config/local.json', {});
-  const merged = { ...base, ...local };
+/** Merge config/local.json and AGY_CONFIG over the defaults, one level deep: sections (upstream, scheduler...) merge; arrays/scalars replace */
+export function mergeConfig(base: Json, overlay: Json): Json {
+  const merged = { ...base, ...overlay };
   for (const key of Object.keys(base)) {
-    if (base[key] && typeof base[key] === 'object' && !Array.isArray(base[key]) && local[key]) {
-      merged[key] = { ...base[key], ...local[key] };
+    if (base[key] && typeof base[key] === 'object' && !Array.isArray(base[key]) && overlay[key]) {
+      merged[key] = { ...base[key], ...overlay[key] };
     }
   }
+  return merged;
+}
+
+export function loadConfig(): Json {
+  let merged = mergeConfig(loadJson<Json>('config/default.json'), loadJson<Json>('config/local.json', {}));
   const envFile = process.env.AGY_CONFIG;
-  if (envFile) Object.assign(merged, JSON.parse(readFileSync(envFile, 'utf8')));
+  if (envFile) merged = mergeConfig(merged, JSON.parse(readFileSync(envFile, 'utf8')));
   if (process.env.AGY_PORT) merged.port = Number(process.env.AGY_PORT);
   if (process.env.AGY_HOST) merged.host = process.env.AGY_HOST;
   if (process.env.AGY_API_KEYS) merged.apiKeys = process.env.AGY_API_KEYS.split(',').filter(Boolean);

@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, readdirSync, statSync, chmodSync } from 'node:fs';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fetchJson } from './net.ts';
@@ -35,6 +35,8 @@ export type Account = {
   refreshRevoked?: boolean;
   /** per-(model,kind) timestamps for concurrent failure deduplication */
   lastFailWindow?: Record<string, number>;
+  /** file this account was loaded from (undefined for AGY_ACCOUNTS_JSON); used by persistTokens */
+  source?: string;
 };
 
 function normalize(raw: any, index: number, cfg: any): Account {
@@ -66,6 +68,7 @@ function normalize(raw: any, index: number, cfg: any): Account {
 
 export function loadAccounts(cfg: any): Account[] {
   let raw: any[] = [];
+  const sources: (string | undefined)[] = [];
   const envJson = process.env.AGY_ACCOUNTS_JSON;
   if (envJson) {
     const parsed = JSON.parse(envJson);
@@ -74,7 +77,7 @@ export function loadAccounts(cfg: any): Account[] {
     const path = resolve(ROOT, cfg.accountsFile || 'config/accounts.json');
     if (existsSync(path)) {
       const parsed = JSON.parse(readFileSync(path, 'utf8'));
-      raw.push(...(Array.isArray(parsed) ? parsed : (parsed.accounts || [])));
+      for (const e of Array.isArray(parsed) ? parsed : (parsed.accounts || [])) { raw.push(e); sources[raw.length - 1] = path; }
     }
     const dir = resolve(ROOT, cfg.accountsDir || 'config/accounts');
     if (existsSync(dir) && statSync(dir).isDirectory()) {
@@ -86,7 +89,7 @@ export function loadAccounts(cfg: any): Account[] {
           const stem = basename(name, '.json');
           const entries = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.accounts) ? parsed.accounts : [parsed]);
           for (const e of entries) {
-            if (e && typeof e === 'object') raw.push({ id: e.id || e.email || stem, ...e });
+            if (e && typeof e === 'object') { raw.push({ id: e.id || e.email || stem, ...e }); sources[raw.length - 1] = fp; }
           }
         } catch (e: any) {
           log('warn', `skipping unreadable account file ${name}: ${e.message}`);
@@ -100,6 +103,7 @@ export function loadAccounts(cfg: any): Account[] {
     const a = normalize(raw[i], i, cfg);
     if ((!a.refresh_token && !a.access_token) || seen.has(a.id)) continue;
     seen.add(a.id);
+    a.source = sources[i];
     out.push(a);
   }
   return out;
@@ -194,22 +198,38 @@ export function flushRuntimeState(cfg: any, accounts: Account[]): void {
   renameSync(tmp, path);
 }
 
+/** Atomic write of a credentials file, owner-only (0600) even if the tmp file already existed. */
+function writeSecretFile(path: string, text: string): void {
+  const tmp = `${path}.tmp`;
+  writeFileSync(tmp, text, { mode: 0o600 });
+  chmodSync(tmp, 0o600);
+  renameSync(tmp, path);
+}
+
+/** Write refreshed credentials back to each account's own source file (accountsFile or accountsDir/*.json). */
+// shortcut: runs after each metadata refresh, so a rotated refresh_token waits up to quotaRefreshMs; call it from ensureAccessToken if that gap matters
 export function persistTokens(cfg: any, accounts: Account[]): void {
   if (process.env.AGY_PERSIST_TOKENS !== '1') return;
-  const path = resolve(ROOT, cfg.accountsFile || 'config/accounts.json');
-  if (!existsSync(path)) return;
-  const original = JSON.parse(readFileSync(path, 'utf8'));
-  const list: any[] = Array.isArray(original) ? original : (original.accounts || []);
-  for (const a of accounts) {
-    const slot = list.find((x: any) => String(x.id || x.email) === a.id);
-    if (!slot) continue;
-    slot.access_token = a.access_token;
-    slot.expiry = a.expiry;
-    slot.project_id = a.project_id;
+  const bySource = new Map<string, Account[]>();
+  for (const a of accounts) if (a.source) bySource.set(a.source, [...(bySource.get(a.source) || []), a]);
+  for (const [path, list] of bySource) {
+    try {
+      const original = JSON.parse(readFileSync(path, 'utf8'));
+      const entries: any[] = Array.isArray(original) ? original : (Array.isArray(original?.accounts) ? original.accounts : [original]);
+      const stem = basename(path, '.json');
+      for (const a of list) {
+        const slot = entries.find((x: any) => x && String(x.id || x.email || stem) === a.id);
+        if (!slot) continue;
+        slot.access_token = a.access_token;
+        slot.expiry = a.expiry;
+        slot.project_id = a.project_id;
+        if (a.refresh_token) slot.refresh_token = a.refresh_token;
+      }
+      writeSecretFile(path, JSON.stringify(original, null, 2));
+    } catch (e: any) {
+      log('warn', `token persist skipped for ${basename(path)}: ${e.message}`);
+    }
   }
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, JSON.stringify(original, null, 2));
-  renameSync(tmp, path);
 }
 
 /** Single-flight OAuth refresh. Never logs token material. */
@@ -325,10 +345,12 @@ export async function refreshMetadata(a: Account, cfg: any, token: string): Prom
   } catch { /* quota is best-effort */ }
 }
 
-function extractQuota(data: any): number | undefined {
+/** Remaining quota as a 0-100 percentage. Keys named *fraction* / *ratio* are 0-1 and get scaled. */
+export function extractQuota(data: any): number | undefined {
   if (!data || typeof data !== 'object') return undefined;
   for (const [key, v] of Object.entries(data)) {
-    if (typeof v === 'number' && v >= 0 && v <= 100 && /remaining|percent|fraction|ratio/i.test(key)) return v;
+    if (typeof v === 'number' && v >= 0 && v <= 1 && /fraction|ratio/i.test(key)) return v * 100;
+    if (typeof v === 'number' && v >= 0 && v <= 100 && /remaining|percent/i.test(key) && !/fraction|ratio/i.test(key)) return v;
     if (v && typeof v === 'object') {
       const nested = extractQuota(v);
       if (nested !== undefined) return nested;

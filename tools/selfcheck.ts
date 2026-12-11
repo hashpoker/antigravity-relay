@@ -1,5 +1,5 @@
 /** Offline self-check: protocol fidelity, fingerprint stability, scheduling, protobuf decoding. */
-import { loadConfig, stableStringify, sseEvents } from '../src/util.ts';
+import { loadConfig, mergeConfig, stableStringify, sseEvents } from '../src/util.ts';
 import { ModelRouter } from '../src/models.ts';
 import { openaiToGemini, openaiNonStream, OpenAISSE, responsesToGemini, responsesNonStream, ResponsesSSE } from '../src/protocol/openai.ts';
 import { claudeToGemini, claudeNonStream, ClaudeSSE, signatureCache } from '../src/protocol/claude.ts';
@@ -7,8 +7,8 @@ import { geminiRequest, geminiNonStream } from '../src/protocol/gemini.ts';
 import { buildEnvelope, computePrefixKey, computeSessionKey, computeRequestId, classify } from '../src/upstream.ts';
 import { Scheduler } from '../src/selector.ts';
 import { decodeProto, collectText } from '../src/protobuf.ts';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { loadRuntimeState, flushRuntimeState, ensureAccessToken, coolDown, loadAccounts, type Account } from '../src/accounts.ts';
+import { mkdirSync, rmSync, writeFileSync, readFileSync, statSync } from 'node:fs';
+import { loadRuntimeState, flushRuntimeState, ensureAccessToken, coolDown, loadAccounts, persistTokens, extractQuota, type Account } from '../src/accounts.ts';
 import { Dispatcher } from '../src/dispatch.ts';
 import { now } from '../src/util.ts';
 
@@ -200,6 +200,28 @@ console.log('\n[7] Model mapping + error classification');
   ok('400 not retryable', classify(400, 'bad request').retryable === false);
   ok('5xx retryable', classify(503, '').kind === '5xx');
   ok('network retryable', classify(0, 'ECONNRESET').kind === 'network');
+  const mc = mergeConfig({ port: 1, upstream: { userAgent: 'ua', baseUrls: ['a', 'b'] } }, { upstream: { baseUrls: ['c'] } });
+  ok('config overlay merges sections, replaces arrays', mc.upstream.userAgent === 'ua' && mc.upstream.baseUrls.join() === 'c' && mc.port === 1);
+  ok('"403" digits in a 400 message stay client', classify(400, 'prompt has 4030 tokens').kind === 'client');
+  ok('bare "quota" prose in a 400 stays client', classify(400, 'field quota_project is invalid').kind === 'client');
+  // rendezvous: adding one account must move only sessions that now land on the new account
+  const base = ['r1', 'r2', 'r3', 'r4'].map(acct);
+  const s4 = new Scheduler(base, cfg), s5 = new Scheduler([...base, acct('r5')], cfg);
+  let moved = 0;
+  for (let i = 0; i < 200; i++) {
+    const c = { sessionKey: `sess-${i}`, prefixKey: `p-${i}`, model: 'm' };
+    const a = s4.pick(c)!.id, b = s5.pick(c)!.id;
+    if (a !== b && b !== 'r5') moved++;
+  }
+  ok('adding an account only moves sessions onto the new account', moved === 0, `moved=${moved}`);
+  const busy = acct('busy'); busy.cooldownUntil = now() + 60_000;
+  ok('hasEligible false when only account is cooling', new Scheduler([busy], cfg).hasEligible({ sessionKey: 'h', prefixKey: 'h', model: 'm' }) === false);
+  const abAcct = acct('ab1');
+  const abDisp = new Dispatcher([abAcct], new Scheduler([abAcct], cfg), { ...cfg, cache: { ...cfg.cache, quotaRefreshMs: 0 } });
+  const ac = new AbortController(); ac.abort();
+  const abRes: any = { headersSent: true, writableEnded: true, setHeader() {} };
+  const abOut = await abDisp.handle({ frontend: { stream: false, model: 'm' } as any, request: { contents: [] }, res: abRes, signal: ac.signal });
+  ok('aborted client never reaches account selection', abOut.prompt === 0 && abAcct.inFlight === 0 && abDisp.metrics().requests === 0);
 }
 
 console.log('\n[8] Protobuf wire decoder');
@@ -253,6 +275,27 @@ console.log('\n[9] Runtime state persistence');
   if (prevEnv !== undefined) process.env.AGY_ACCOUNTS_JSON = prevEnv;
   rmSync(tmpDir, { recursive: true, force: true });
   ok('accountsDir loads per-file JSON and skips malformed files', loadedDir.length === 1 && loadedDir[0].id === 'acct-one' && loadedDir[0].proxy === 'http://127.0.0.1:8888');
+  {
+    const pDir = `/tmp/agy-persist-${process.pid}`;
+    rmSync(pDir, { recursive: true, force: true });
+    mkdirSync(`${pDir}/accounts`, { recursive: true });
+    writeFileSync(`${pDir}/main.json`, JSON.stringify([{ id: 'm1', refresh_token: 'old-m1' }]), { mode: 0o644 });
+    writeFileSync(`${pDir}/accounts/solo.json`, JSON.stringify({ refresh_token: 'old-solo' }), { mode: 0o644 });
+    const pAccts = loadAccounts({ ...cfg, accountsFile: `${pDir}/main.json`, accountsDir: `${pDir}/accounts` });
+    for (const a of pAccts) { a.refresh_token = `new-${a.id}`; a.access_token = `at-${a.id}`; }
+    const prevEnv = process.env.AGY_PERSIST_TOKENS;
+    process.env.AGY_PERSIST_TOKENS = '1';
+    persistTokens(cfg, pAccts);
+    if (prevEnv === undefined) delete process.env.AGY_PERSIST_TOKENS; else process.env.AGY_PERSIST_TOKENS = prevEnv;
+    const main = JSON.parse(readFileSync(`${pDir}/main.json`, 'utf8'));
+    const solo = JSON.parse(readFileSync(`${pDir}/accounts/solo.json`, 'utf8'));
+    ok('persistTokens writes rotated refresh_token back', main[0].refresh_token === 'new-m1' && main[0].access_token === 'at-m1');
+    ok('persistTokens also writes accountsDir files', solo.refresh_token === 'new-solo' && solo.access_token === 'at-solo');
+    ok('persisted credential files are 0600', (statSync(`${pDir}/main.json`).mode & 0o777) === 0o600 && (statSync(`${pDir}/accounts/solo.json`).mode & 0o777) === 0o600);
+    rmSync(pDir, { recursive: true, force: true });
+  }
+  ok('quota fraction 0.5 read as 50%', extractQuota({ quota: { remainingFraction: 0.5 } }) === 50);
+  ok('quota percent 30 kept as 30%', extractQuota({ remainingPercent: 30 }) === 30);
 
   const tmpModels = '/tmp/agy-selfcheck-models.json';
   writeFileSync(tmpModels, JSON.stringify({ aliases: {}, rules: [], fallbacks: { 'gemini-3.1-pro-high': ['gemini-3.1-pro-low', 'gemini-2.5-pro'] } }));

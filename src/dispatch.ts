@@ -158,6 +158,8 @@ export class Dispatcher {
       let stopAll = false;
 
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        // client gone (e.g. while queued behind the session lock): don't spend upstream quota
+        if (input.signal?.aborted) return { prompt: 0, completion: 0 };
         const ctx = { sessionKey, prefixKey, model, exclude: tried };
         let account = this.scheduler.pick(ctx);
         if (!account) {
@@ -206,7 +208,7 @@ export class Dispatcher {
             lastErr = Object.assign(new Error(`upstream ${response.status}: ${info.message}`), { status: response.status, info });
             if (info.kind === 'client') { stopAll = true; break; }
             if (!info.retryable || attempt === maxRetries) break;
-            await sleep(jitter(Math.min(this.cfg.scheduler.maxDelayMs, info.retryAfterMs || this.cfg.scheduler.baseDelayMs * 2 ** attempt)));
+            await this.backoff(info, attempt, ctx);
             continue;
           }
 
@@ -256,12 +258,12 @@ export class Dispatcher {
           if (streamStarted) {
             if (requestUsage.prompt || requestUsage.cached) this.scheduler.noteUsage(requestUsage.cached, requestUsage.prompt);
             if (frontend.stream) frontend.streamError(res, err);
-            else if (!res.writableEnded) sendJson(res, frontend.errorBody(err).status, frontend.errorBody(err).body);
+            else if (!res.writableEnded) { const e = frontend.errorBody(err); sendJson(res, e.status, e.body); }
             return { prompt: requestUsage.prompt, completion: requestUsage.completion };
           }
           if (info.kind === 'client') { stopAll = true; break; }
           if (!info.retryable || attempt === maxRetries) break;
-          await sleep(jitter(Math.min(this.cfg.scheduler.maxDelayMs, info.retryAfterMs || this.cfg.scheduler.baseDelayMs * 2 ** attempt)));
+          await this.backoff(info, attempt, ctx);
         } finally {
           this.scheduler.release(account);
         }
@@ -276,6 +278,13 @@ export class Dispatcher {
       else sendJson(res, e.status, e.body);
     }
     return { prompt: 0, completion: 0 };
+  }
+
+  /** Account-scoped failures (429/401/403) switch accounts immediately when another one is free;
+   *  upstream-wide failures (5xx/network) or an exhausted pool still back off. */
+  private async backoff(info: { kind: string; retryAfterMs?: number }, attempt: number, ctx: { sessionKey: string; prefixKey: string; model: string; exclude: Set<string> }): Promise<void> {
+    if ((info.kind === '429' || info.kind === '401' || info.kind === '403') && this.scheduler.hasEligible(ctx)) return;
+    await sleep(jitter(Math.min(this.cfg.scheduler.maxDelayMs, info.retryAfterMs || this.cfg.scheduler.baseDelayMs * 2 ** attempt)));
   }
 
   private onFailure(account: Account, kind: string, model: string, retryAfterMs?: number, reason?: string): void {

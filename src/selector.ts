@@ -65,6 +65,11 @@ export class Scheduler {
     return true;
   }
 
+  /** Side-effect-free: is any account selectable right now without relaxing limits? */
+  hasEligible(ctx: SelectContext): boolean {
+    return this.accounts.some((a) => this.eligible(a, ctx));
+  }
+
   pick(ctx: SelectContext): Account | null {
     const candidates = this.accounts.filter((a) => this.eligible(a, ctx));
     if (!candidates.length) return null;
@@ -75,7 +80,8 @@ export class Scheduler {
     for (const a of candidates) {
       const cap = a.maxConcurrency ?? this.config?.scheduler?.maxConcurrencyPerAccount ?? 2;
       // deterministic rendezvous base: same session + same account set -> same account
-      let score = hashUnit(`${ctx.sessionKey}|${a.id}|${this.accounts.length}`) * 1.0;
+      // no account count in the key: adding/removing one account only moves ~1/N sessions
+      let score = hashUnit(`${ctx.sessionKey}|${a.id}`);
       // affinity bonuses dominate lightly-loaded noise but never break the base ordering blindly
       if (sticky && sticky.until > now() && sticky.accountId === a.id) score += 0.45;
       if (owner && owner.lastSeen + this.stickyTtlMs > now() && owner.accountId === a.id) score += 0.35;
@@ -162,7 +168,7 @@ export class Scheduler {
   affinity(ctx: SelectContext): Array<{ id: string; score: number; inFlight: number; cooldownMs: number }> {
     return this.accounts.map((a) => ({
       id: a.id,
-      score: Number(hashUnit(`${ctx.sessionKey}|${a.id}|${this.accounts.length}`).toFixed(4)),
+      score: Number(hashUnit(`${ctx.sessionKey}|${a.id}`).toFixed(4)),
       inFlight: a.inFlight,
       cooldownMs: Math.max(0, a.cooldownUntil - now()),
     })).sort((x, y) => y.score - x.score);
