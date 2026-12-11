@@ -15,6 +15,8 @@ import {
   loadAccounts, persistTokens, extractQuota, type Account,
 } from '../src/accounts.ts';
 import { Dispatcher } from '../src/dispatch.ts';
+import { resolveRemoteMedia, isBlockedAddress } from '../src/protocol/core.ts';
+import http from 'node:http';
 
 const cfg = loadConfig();
 const acct = (id: string): Account => ({
@@ -530,5 +532,29 @@ describe('[9] Runtime state persistence & account lifecycle', () => {
     rmSync(tmpModels, { force: true });
     assert.deepEqual(fbRouter.fallbacksFor('gemini-3.1-pro-high'), ['gemini-3.1-pro-low', 'gemini-2.5-pro']);
     assert.deepEqual(fbRouter.fallbacksFor('other'), []);
+  });
+});
+
+describe('Remote media fetch guard', () => {
+  test('private, loopback and mapped addresses are blocked; public ones allowed', () => {
+    for (const ip of ['127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', '::', 'fe80::1', 'fd00::1', '::ffff:127.0.0.1']) {
+      assert.equal(isBlockedAddress(ip), true, ip);
+    }
+    for (const ip of ['8.8.8.8', '142.250.0.1', '2001:4860:4860::8888']) assert.equal(isBlockedAddress(ip), false, ip);
+  });
+
+  test('resolveRemoteMedia never fetches a loopback URL (direct or by hostname)', async () => {
+    let hits = 0;
+    const srv = http.createServer((_req, res) => { hits++; res.end('x'); });
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+    const port = (srv.address() as any).port;
+    const req = { contents: [{ role: 'user', parts: [
+      { fileData: { fileUri: `http://127.0.0.1:${port}/a.png`, mimeType: 'image/png' } },
+      { fileData: { fileUri: `http://localhost:${port}/b.png`, mimeType: 'image/png' } },
+    ] }] };
+    await resolveRemoteMedia(req);
+    srv.close();
+    assert.equal(hits, 0);
+    assert.ok(req.contents[0].parts.every((p: any) => p.fileData && !p.inlineData));
   });
 });

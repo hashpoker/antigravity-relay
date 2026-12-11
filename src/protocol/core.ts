@@ -1,7 +1,74 @@
 /** Shared helpers for the three frontends. The internal representation is a Gemini
  *  GenerateContentRequest, but no field is ever dropped: unmapped client fields are
  *  carried in a sidecar on the request so the payload remains fully transparent. */
+import http from 'node:http';
+import https from 'node:https';
+import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
+import { BlockList, isIP } from 'node:net';
 import { now } from '../util.ts';
+
+const MEDIA_MAX_BYTES = 10 * 1024 * 1024;
+const blockedNets = new BlockList();
+for (const [net, prefix] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.168.0.0', 16], ['198.18.0.0', 15], ['224.0.0.0', 3]] as const) blockedNets.addSubnet(net, prefix, 'ipv4');
+for (const [net, prefix] of [['::', 127], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8]] as const) blockedNets.addSubnet(net, prefix, 'ipv6');
+
+/** Loopback, private, link-local, CGNAT, multicast/reserved and IPv4-mapped addresses are never fetched. */
+export function isBlockedAddress(ip: string): boolean {
+  const family = isIP(ip);
+  if (family === 4) return blockedNets.check(ip, 'ipv4');
+  if (family === 6) {
+    // IPv4-mapped (::ffff:a.b.c.d or ::ffff:7f00:1): judge by the embedded IPv4 address
+    const m = ip.toLowerCase().match(/^::ffff:(?:(\d+\.\d+\.\d+\.\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/);
+    if (m) {
+      const v4 = m[1] ?? [parseInt(m[2], 16) >> 8, parseInt(m[2], 16) & 255, parseInt(m[3], 16) >> 8, parseInt(m[3], 16) & 255].join('.');
+      return blockedNets.check(v4, 'ipv4');
+    }
+    return blockedNets.check(ip, 'ipv6');
+  }
+  return true;
+}
+
+// Checked at connect time, so a DNS answer that changes between check and connect cannot slip through.
+function safeLookup(hostname: string, options: any, cb: (...args: any[]) => void): void {
+  dnsLookup(hostname, { ...options, all: true }, (err, addrs) => {
+    if (err) return cb(err);
+    const list = addrs as unknown as LookupAddress[];
+    if (!list.length || list.some((a) => isBlockedAddress(a.address))) return cb(new Error(`blocked media host ${hostname}`));
+    if (options?.all) cb(null, list);
+    else cb(null, list[0].address, list[0].family);
+  });
+}
+
+/** GET a public http(s) URL with a size cap; redirects are re-validated hop by hop. */
+function fetchMedia(uri: string, hops = 3): Promise<{ buf: Buffer; contentType?: string } | null> {
+  let url: URL;
+  try { url = new URL(uri); } catch { return Promise.resolve(null); }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return Promise.resolve(null);
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (isIP(host) && isBlockedAddress(host)) return Promise.resolve(null);
+  const transport = url.protocol === 'https:' ? https : http;
+  return new Promise((resolve) => {
+    const req = transport.get(url, { lookup: safeLookup as any, agent: false, signal: AbortSignal.timeout(10_000) }, (res) => {
+      const status = res.statusCode || 0;
+      if (status >= 300 && status < 400 && res.headers.location) {
+        res.resume();
+        resolve(hops > 0 ? fetchMedia(new URL(res.headers.location, url).toString(), hops - 1) : null);
+        return;
+      }
+      if (status !== 200 || Number(res.headers['content-length'] || 0) > MEDIA_MAX_BYTES) { res.resume(); resolve(null); return; }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      res.on('data', (c: Buffer) => {
+        size += c.length;
+        if (size > MEDIA_MAX_BYTES) { req.destroy(); resolve(null); return; }
+        chunks.push(c);
+      });
+      res.on('end', () => resolve(size <= MEDIA_MAX_BYTES ? { buf: Buffer.concat(chunks), contentType: res.headers['content-type'] } : null));
+      res.on('error', () => resolve(null));
+    });
+    req.on('error', () => resolve(null));
+  });
+}
 
 const GEMINI_PASSTHROUGH_KEYS = ['safetySettings', 'cachedContent', 'labels'];
 
@@ -81,12 +148,10 @@ export async function resolveRemoteMedia(request: any): Promise<void> {
       return;
     }
     try {
-      const res = await fetch(uri, { signal: AbortSignal.timeout(10_000) });
-      if (!res.ok) return;
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > 10 * 1024 * 1024) return;
-      const ct = (res.headers.get('content-type') || locs[0].parts[locs[0].i].fileData.mimeType || 'image/png').split(';')[0].trim();
-      const part = { inlineData: { mimeType: ct, data: buf.toString('base64') } };
+      const got = await fetchMedia(uri);
+      if (!got) return;
+      const ct = (got.contentType || locs[0].parts[locs[0].i].fileData.mimeType || 'image/png').split(';')[0].trim();
+      const part = { inlineData: { mimeType: ct, data: got.buf.toString('base64') } };
       mediaCachePut(uri, part, part.inlineData.data.length * 2);
       for (const { parts, i } of locs) parts[i] = part;
     } catch { /* keep original part if unreachable */ }

@@ -154,7 +154,7 @@ curl 'http://127.0.0.1:8080/v1beta/models/gemini-3-flash:generateContent?key=sk-
 
 - **Gemini 原生端点**：客户端 body 直接作为 `envelope.request`，对象引用都不换，字段一个不删。`selfcheck` 与 `e2e` 都验证了 `maxOutputTokens`、`safetySettings`、`parametersJsonSchema.$schema`、自定义字段原样到达上游。
 - **`/raw/:method`**：调用方自己给整个 envelope，网关只补认证与稳定指纹，不改 body。
-- **OpenAI / Claude**：按 Google `v1internal` 严格 Protobuf schema 做语义映射：工具 schema 映射为 `parametersJsonSchema`，保留 `functionCall.id`/`functionResponse.id`、合并连续同角色/多工具返回、公网图片并行拉取并做 10 分钟 / 64 MiB 缓存转 `inlineData`、Claude 开启 thinking 时自动过滤不兼容的采样参数（`temperature` / `top_k` / `top_p < 0.95`），不注入上游不识别的私有字段（避免 400），也不注入 system prompt 或裁剪 tools。
+- **OpenAI / Claude**：按 Google `v1internal` 严格 Protobuf schema 做语义映射：工具 schema 映射为 `parametersJsonSchema`，保留 `functionCall.id`/`functionResponse.id`、合并连续同角色/多工具返回、公网图片并行拉取并做 10 分钟 / 64 MiB 缓存转 `inlineData`（防 SSRF：连接时校验解析出的 IP，拒绝回环 / 内网 / 链路本地 / CGNAT / 组播地址，重定向逐跳复检、最多 3 跳，单张上限 10 MiB 流式截断）、Claude 开启 thinking 时自动过滤不兼容的采样参数（`temperature` / `top_k` / `top_p < 0.95`），不注入上游不识别的私有字段（避免 400），也不注入 system prompt 或裁剪 tools。
 
 ## 降封号：只改调度，不改内容
 
