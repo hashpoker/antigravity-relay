@@ -1,6 +1,6 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { ROOT, log } from './util.ts';
+import { ROOT, log, type Config } from './util.ts';
 
 export type ModelRule = { match: string; target: string };
 
@@ -12,11 +12,11 @@ export class ModelRouter {
   private discovered = new Set<string>();
   private thinkingSuffixes: string[] = [];
 
-  constructor(cfg: any) {
+  constructor(cfg: Pick<Config, 'modelsFile'>) {
     this.reload(cfg);
   }
 
-  reload(cfg: any): void {
+  reload(cfg: Pick<Config, 'modelsFile'>): void {
     const file = resolve(ROOT, cfg.modelsFile || 'config/models.json');
     const doc = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
     this.aliases = doc.aliases || {};

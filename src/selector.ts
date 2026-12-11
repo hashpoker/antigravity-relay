@@ -1,4 +1,4 @@
-import { hashUnit, now } from './util.ts';
+import { hashUnit, log, now, type Config } from './util.ts';
 import type { Account } from './accounts.ts';
 
 export type SelectContext = {
@@ -35,17 +35,22 @@ export class Scheduler {
   private locks = new Map<string, LockEntry>();
   private stickyTtlMs: number;
   private accounts: Account[];
-  private config: any;
+  private config: Config;
   public stats: SchedulerStats = {
     selections: 0, stickyHits: 0, prefixHits: 0, serializedWaits: 0, retries: 0,
     accountSwitches: 0, upstreamCachedTokens: 0, upstreamPromptTokens: 0, byAccount: {},
   };
 
-  constructor(accounts: Account[], config: any) {
+  constructor(accounts: Account[], config: Config) {
     this.accounts = accounts;
     this.config = config;
     this.stickyTtlMs = config?.cache?.stickyTtlMs ?? 1800000;
     for (const a of accounts) this.stats.byAccount[a.id] = { requests: 0, failures: 0, inFlight: 0 };
+  }
+
+  setConfig(config: Config): void {
+    this.config = config;
+    this.stickyTtlMs = config?.cache?.stickyTtlMs ?? 1800000;
   }
 
   setAccounts(accounts: Account[]): void {
@@ -148,19 +153,53 @@ export class Scheduler {
     this.stats.upstreamPromptTokens += promptTokens;
   }
 
-  /** Serialize requests of one conversation so a parallel burst cannot scramble cache prefixes. */
-  async withSessionLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    if (this.locks.has(key)) this.stats.serializedWaits++;
-    const prev: Promise<any> = this.locks.get(key)?.tail ?? Promise.resolve();
-    let release!: () => void;
-    const gate = new Promise<void>((r) => { release = r; });
-    const tail = prev.then(() => gate);
-    this.locks.set(key, { tail });
-    await prev;
+  /** Serialize requests of one conversation so a parallel burst cannot scramble cache prefixes.
+   *  Bounded by sessionLockTimeoutMs (default 60s) and client abort so a hung request never blocks a session indefinitely. */
+  async withSessionLock<T>(key: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const prevEntry = this.locks.get(key);
+    if (prevEntry) this.stats.serializedWaits++;
+    const prev: Promise<void> = prevEntry?.tail ?? Promise.resolve();
+    let done!: () => void;
+    const myDone = new Promise<void>((r) => { done = r; });
+    this.locks.set(key, { tail: myDone });
+    const clearTail = () => { if (this.locks.get(key)?.tail === myDone) this.locks.delete(key); };
+
+    if (prevEntry) {
+      const timeoutMs = this.config?.scheduler?.sessionLockTimeoutMs ?? 60_000;
+      const outcome = await new Promise<'ready' | 'timeout' | 'aborted'>((resolve) => {
+        if (signal?.aborted) { resolve('aborted'); return; }
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (status: 'ready' | 'timeout' | 'aborted') => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          resolve(status);
+        };
+        const onAbort = () => finish('aborted');
+        signal?.addEventListener('abort', onAbort, { once: true });
+        if (timeoutMs > 0) {
+          timer = setTimeout(() => finish('timeout'), timeoutMs);
+        }
+        prev.then(() => finish('ready'), () => finish('ready'));
+      });
+      if (outcome === 'aborted') {
+        // Keep followers serialized behind the active holder rather than releasing early.
+        prev.then(() => { done(); clearTail(); }, () => { done(); clearTail(); });
+        const err = new Error('session lock wait aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (outcome === 'timeout') {
+        log('warn', `session lock wait timed out after ${timeoutMs}ms, proceeding`);
+      }
+    }
+
     try { return await fn(); }
     finally {
-      release();
-      if (this.locks.get(key)?.tail === tail) this.locks.delete(key);
+      done();
+      clearTail();
     }
   }
 

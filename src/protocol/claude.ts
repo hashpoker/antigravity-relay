@@ -1,6 +1,6 @@
 import {
   copyGeminiFields, mergeConsecutiveContents, mediaToGeminiPart, textOfParts, thoughtOfParts,
-  usageSum, finishReasonOf, mergeChunks, mapFinishToClaude, geminiPartToOpenAI,
+  mergeUsage, usageSum, finishReasonOf, mergeChunks, mapFinishToClaude, geminiPartToOpenAI, type UsageTotals,
 } from './core.ts';
 import { sha256Hex, stableStringify } from '../util.ts';
 
@@ -143,13 +143,16 @@ export function claudeToGemini(body: any, opts: { enableThinking?: boolean } = {
 
 type ClaudeCtx = { model: string; id: string; stopSequences?: string[] };
 
-function claudeUsage(chunks: any[]): any {
-  const u = usageSum(chunks);
+function formatClaudeUsage(u: UsageTotals): any {
   return {
     input_tokens: u.prompt,
     output_tokens: u.completion,
     ...(u.cached ? { cache_read_input_tokens: u.cached, cache_creation_input_tokens: 0 } : {}),
   };
+}
+
+function claudeUsage(chunks: any[]): any {
+  return formatClaudeUsage(usageSum(chunks));
 }
 
 export function claudeNonStream(chunks: any[], ctx: ClaudeCtx): any {
@@ -184,6 +187,8 @@ export class ClaudeSSE {
   private finished = false;
   private hasTool = false;
   private lastThoughtSig = '';
+  private usage: UsageTotals = { prompt: 0, completion: 0, cached: 0, total: 0 };
+  private finishReason?: string;
   private ctx: ClaudeCtx;
   constructor(ctx: ClaudeCtx) { this.ctx = ctx; }
 
@@ -224,6 +229,8 @@ export class ClaudeSSE {
   }
 
   onChunk(chunk: any): string[] {
+    mergeUsage(this.usage, chunk);
+    if (!this.finishReason) this.finishReason = finishReasonOf(chunk);
     const parts = chunk?.candidates?.[0]?.content?.parts || [];
     const out: string[] = [];
     for (const p of parts) {
@@ -262,11 +269,12 @@ export class ClaudeSSE {
     return out.filter(Boolean);
   }
 
-  finish(chunks: any[], explicitReason?: string): string {
+  finish(chunks: any[] = [], explicitReason?: string): string {
     if (this.finished) return '';
     this.finished = true;
-    const u = claudeUsage(chunks);
-    const reason = explicitReason || mapFinishToClaude(finishReasonOf(chunks.find((c) => finishReasonOf(c)) || {}), this.hasTool);
+    const u = chunks.length ? claudeUsage(chunks) : formatClaudeUsage(this.usage);
+    const rawReason = chunks.length ? finishReasonOf(chunks.find((c) => finishReasonOf(c)) || {}) : this.finishReason;
+    const reason = explicitReason || mapFinishToClaude(rawReason, this.hasTool);
     return this.close()
       + this.ev('message_delta', { delta: { stop_reason: reason, stop_sequence: null }, usage: u })
       + this.ev('message_stop', {});

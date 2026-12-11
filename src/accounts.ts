@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, readdir
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fetchJson } from './net.ts';
-import { ROOT, log, now, sleep } from './util.ts';
+import { ROOT, log, now, sleep, type Config } from './util.ts';
 
 export type Account = {
   id: string;
@@ -39,7 +39,7 @@ export type Account = {
   source?: string;
 };
 
-function normalize(raw: any, index: number, cfg: any): Account {
+function normalize(raw: any, index: number, cfg: Config): Account {
   const a: Account = {
     id: String(raw.id || raw.email || `acct-${index + 1}`),
     email: raw.email,
@@ -66,7 +66,7 @@ function normalize(raw: any, index: number, cfg: any): Account {
   return a;
 }
 
-export function loadAccounts(cfg: any): Account[] {
+export function loadAccounts(cfg: Config): Account[] {
   let raw: any[] = [];
   const sources: (string | undefined)[] = [];
   const envJson = process.env.AGY_ACCOUNTS_JSON;
@@ -109,13 +109,11 @@ export function loadAccounts(cfg: any): Account[] {
   return out;
 }
 
-function statePath(cfg: any): string {
+function statePath(cfg: Pick<Config, 'stateFile'>): string {
   return resolve(ROOT, cfg.stateFile || 'config/runtime-state.json');
 }
 
-/** Restore non-secret runtime state (project_id + active cooldowns) across restarts. */
-export function loadRuntimeState(cfg: any, accounts: Account[]): void {
-  const path = statePath(cfg);
+function loadRuntimeStateFromPath(path: string, accounts: Account[]): void {
   if (!existsSync(path)) return;
   try {
     const doc = JSON.parse(readFileSync(path, 'utf8'));
@@ -136,11 +134,6 @@ export function loadRuntimeState(cfg: any, accounts: Account[]): void {
   }
 }
 
-let stateTimer: NodeJS.Timeout | undefined;
-let stateSaving = false;
-let stateDirty = false;
-let lastStateTarget: { cfg: any; accounts: Account[] } | undefined;
-
 function serializeState(accounts: Account[]): string {
   const t = now();
   const out: Record<string, any> = {};
@@ -160,42 +153,75 @@ function serializeState(accounts: Account[]): string {
   return JSON.stringify(out, null, 2);
 }
 
-export function scheduleStateSave(cfg: any, accounts: Account[]): void {
-  lastStateTarget = { cfg, accounts };
-  stateDirty = true;
-  if (stateTimer) return;
-  stateTimer = setTimeout(() => { stateTimer = undefined; void saveStateAsync(); }, 1000);
-  stateTimer.unref?.();
-}
-
-async function saveStateAsync(): Promise<void> {
-  if (stateSaving || !lastStateTarget) return;
-  stateSaving = true;
-  try {
-    while (stateDirty && lastStateTarget) {
-      stateDirty = false;
-      const { cfg, accounts } = lastStateTarget;
-      const path = statePath(cfg);
-      const tmp = `${path}.tmp`;
-      await mkdir(dirname(path), { recursive: true });
-      await writeFile(tmp, serializeState(accounts));
-      await rename(tmp, path);
-    }
-  } catch (e: any) {
-    log('warn', `async runtime state save failed: ${e.message}`);
-  } finally {
-    stateSaving = false;
-  }
-}
-
-export function flushRuntimeState(cfg: any, accounts: Account[]): void {
-  if (stateTimer) { clearTimeout(stateTimer); stateTimer = undefined; }
-  stateDirty = false;
-  const path = statePath(cfg);
+function writeRuntimeStateToPath(path: string, accounts: Account[]): void {
   const tmp = `${path}.tmp`;
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(tmp, serializeState(accounts));
   renameSync(tmp, path);
+}
+
+/** Restore non-secret runtime state (project_id + active cooldowns) across restarts. */
+export function loadRuntimeState(cfg: Pick<Config, 'stateFile'>, accounts: Account[]): void {
+  loadRuntimeStateFromPath(statePath(cfg), accounts);
+}
+
+export function flushRuntimeState(cfg: Pick<Config, 'stateFile'>, accounts: Account[]): void {
+  writeRuntimeStateToPath(statePath(cfg), accounts);
+}
+
+/** Instance-scoped runtime state persistence (isolated across tests and multi-instance runs). */
+export class RuntimeStateStore {
+  private path: string;
+  private timer?: NodeJS.Timeout;
+  private saving = false;
+  private dirty = false;
+  private lastAccounts?: Account[];
+
+  constructor(cfg: Pick<Config, 'stateFile'>) {
+    this.path = statePath(cfg);
+  }
+
+  reload(cfg: Pick<Config, 'stateFile'>): void {
+    this.path = statePath(cfg);
+  }
+
+  load(accounts: Account[]): void {
+    loadRuntimeStateFromPath(this.path, accounts);
+  }
+
+  scheduleSave(accounts: Account[]): void {
+    this.lastAccounts = accounts;
+    this.dirty = true;
+    if (this.timer) return;
+    this.timer = setTimeout(() => { this.timer = undefined; void this.saveAsync(); }, 1000);
+    this.timer.unref?.();
+  }
+
+  private async saveAsync(): Promise<void> {
+    if (this.saving || !this.lastAccounts) return;
+    this.saving = true;
+    try {
+      while (this.dirty && this.lastAccounts) {
+        this.dirty = false;
+        const path = this.path;
+        const tmp = `${path}.tmp`;
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(tmp, serializeState(this.lastAccounts));
+        await rename(tmp, path);
+      }
+    } catch (e: any) {
+      log('warn', `async runtime state save failed: ${e.message}`);
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  flush(accounts = this.lastAccounts): void {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    this.dirty = false;
+    if (!accounts) return;
+    writeRuntimeStateToPath(this.path, accounts);
+  }
 }
 
 /** Atomic write of a credentials file, owner-only (0600) even if the tmp file already existed. */
@@ -208,7 +234,7 @@ function writeSecretFile(path: string, text: string): void {
 
 /** Write refreshed credentials back to each account's own source file (accountsFile or accountsDir/*.json). */
 // shortcut: runs after each metadata refresh, so a rotated refresh_token waits up to quotaRefreshMs; call it from ensureAccessToken if that gap matters
-export function persistTokens(cfg: any, accounts: Account[]): void {
+export function persistTokens(_cfg: Config, accounts: Account[]): void {
   if (process.env.AGY_PERSIST_TOKENS !== '1') return;
   const bySource = new Map<string, Account[]>();
   for (const a of accounts) if (a.source) bySource.set(a.source, [...(bySource.get(a.source) || []), a]);
@@ -233,7 +259,7 @@ export function persistTokens(cfg: any, accounts: Account[]): void {
 }
 
 /** Single-flight OAuth refresh. Never logs token material. */
-export async function ensureAccessToken(a: Account, cfg: any, force = false): Promise<string> {
+export async function ensureAccessToken(a: Account, cfg: Config, force = false): Promise<string> {
   const skew = 90_000;
   if (!force && a.access_token && (!a.expiry || a.expiry - now() > skew)) return a.access_token;
   if (a.refreshRevoked) {
@@ -289,7 +315,7 @@ export async function ensureAccessToken(a: Account, cfg: any, force = false): Pr
 }
 
 /** Project discovery is cached per account: it is a per-account fingerprint field, not a per-request one. */
-export async function ensureProjectId(a: Account, cfg: any, token: string): Promise<string | undefined> {
+export async function ensureProjectId(a: Account, cfg: Config, token: string): Promise<string | undefined> {
   if (a.project_id) return a.project_id;
   const base = cfg.upstream.baseUrls[0];
   // One retry: a transient failure here degrades every later request (no
@@ -327,7 +353,7 @@ export async function ensureProjectId(a: Account, cfg: any, token: string): Prom
 }
 
 /** Low-frequency metadata refresh; never on the request hot path. */
-export async function refreshMetadata(a: Account, cfg: any, token: string): Promise<void> {
+export async function refreshMetadata(a: Account, cfg: Config, token: string): Promise<void> {
   const base = cfg.upstream.baseUrls[0];
   const headers = { 'content-type': 'application/json', 'authorization': `Bearer ${token}`, 'user-agent': a.userAgent || cfg.upstream.userAgent };
   try {
@@ -359,7 +385,7 @@ export function extractQuota(data: any): number | undefined {
   return undefined;
 }
 
-export function coolDown(a: Account, kind: string, cfg: any, model?: string, reason?: string, retryAfterMs?: number): void {
+export function coolDown(a: Account, kind: string, cfg: Config, model?: string, reason?: string, retryAfterMs?: number): void {
   const table = cfg.scheduler?.cooldownMs || {};
   const t = now();
   if (kind === '429' && reason === 'capacity') {

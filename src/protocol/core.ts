@@ -108,16 +108,22 @@ export function functionCallsOf(parts: any[] | undefined): any[] {
   return parts.filter((p) => p?.functionCall).map((p) => p.functionCall);
 }
 
-export function usageSum(chunks: any[]): any {
-  let prompt = 0, completion = 0, cached = 0, total = 0;
-  for (const c of chunks) {
-    const u = c?.usageMetadata || c?.usage || {};
-    prompt = Math.max(prompt, Number(u.promptTokenCount || u.inputTokens || 0));
-    completion = Math.max(completion, Number(u.candidatesTokenCount || u.outputTokens || 0));
-    cached = Math.max(cached, Number(u.cachedContentTokenCount || u.cacheReadInputTokens || 0));
-    total = Math.max(total, Number(u.totalTokenCount || 0));
-  }
-  return { prompt, completion, cached, total: total || prompt + completion };
+export type UsageTotals = { prompt: number; completion: number; cached: number; total: number };
+
+export function mergeUsage(acc: UsageTotals, chunk: any): void {
+  const u = chunk?.usageMetadata || chunk?.usage;
+  if (!u) return;
+  acc.prompt = Math.max(acc.prompt, Number(u.promptTokenCount || u.inputTokens || 0));
+  acc.completion = Math.max(acc.completion, Number(u.candidatesTokenCount || u.outputTokens || 0));
+  acc.cached = Math.max(acc.cached, Number(u.cachedContentTokenCount || u.cacheReadInputTokens || 0));
+  acc.total = Math.max(acc.total, Number(u.totalTokenCount || 0));
+}
+
+export function usageSum(chunks: any[]): UsageTotals {
+  const acc: UsageTotals = { prompt: 0, completion: 0, cached: 0, total: 0 };
+  for (const c of chunks) mergeUsage(acc, c);
+  acc.total = acc.total || acc.prompt + acc.completion;
+  return acc;
 }
 
 export function finishReasonOf(chunk: any): string | undefined {

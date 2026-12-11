@@ -184,8 +184,9 @@ AGY_BENCH_BASE=http://127.0.0.1:8080 npm run bench
 ## 验证
 
 ```bash
-npm run selfcheck          # 83/83：协议字段、透传、指纹稳定性、调度、持久化、熔断、多文件账号、降级链、protobuf
-npm run e2e                # 36/36：本地 mock 上游，三协议 + /v1/responses + 流式 + 换号 + 鉴权/热加载/响应头
+npm run selfcheck          # node:test 59 项：协议字段、透传、指纹稳定性、调度、会话锁超时/取消、持久化、熔断、多文件账号、降级链、protobuf
+npm run e2e                # node:test 14 项：本地 mock 上游，三协议 + /v1/responses + 流式 + 换号 + 鉴权/热加载/响应头（单跑某项：node --test --test-name-pattern="关键字" --experimental-strip-types --no-warnings tools/e2e.ts）
+npm run typecheck          # tsc --noEmit 类型检查（需先 npm install 装开发依赖 typescript / @types/node；运行时仍零依赖）
 npm run login -- --check   # 取号工具离线自检：跨平台凭据发现、回调端口兜底、路径/忽略规则
 npm run unpack             # 解包真实对话（--id / --db / --all）
 npm run evidence           # 生成完整回复截图（Chrome headless，按实测页高截取）

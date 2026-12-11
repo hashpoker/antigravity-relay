@@ -1,8 +1,8 @@
-import http from 'node:http';
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { existsSync, watch, type FSWatcher } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
-import { ROOT, loadConfig, loadJson, readBody, sendJson, log, deterministicId, HttpError, stableStringify, now } from './util.ts';
-import { loadAccounts, accountSnapshot, loadRuntimeState, flushRuntimeState } from './accounts.ts';
+import { ROOT, loadConfig, readBody, sendJson, log, deterministicId, HttpError, stableStringify, now, type Config } from './util.ts';
+import { loadAccounts, accountSnapshot, RuntimeStateStore } from './accounts.ts';
 import { Scheduler } from './selector.ts';
 import { ModelRouter } from './models.ts';
 import { Dispatcher } from './dispatch.ts';
@@ -11,22 +11,24 @@ import { openaiToGemini, openaiNonStream, OpenAISSE, responsesToGemini, response
 import { claudeToGemini, claudeNonStream, ClaudeSSE } from './protocol/claude.ts';
 import { geminiRequest, geminiStreamChunk, geminiNonStream, countTokens } from './protocol/gemini.ts';
 import { resolveRemoteMedia } from './protocol/core.ts';
-import { KeyStore } from './keys.ts';
+import { KeyStore, type ApiKey, type Denial } from './keys.ts';
 
-const cfg = loadConfig();
+let cfg: Config = loadConfig();
 let accounts = loadAccounts(cfg);
-loadRuntimeState(cfg, accounts);
+const stateStore = new RuntimeStateStore(cfg);
+stateStore.load(accounts);
 const scheduler = new Scheduler(accounts, cfg);
 const router = new ModelRouter(cfg);
-const dispatcher = new Dispatcher(accounts, scheduler, cfg, now(), (ids) => router.addDiscovered(ids));
+const dispatcher = new Dispatcher(accounts, scheduler, cfg, now(), (ids) => router.addDiscovered(ids), stateStore);
 const keystore = new KeyStore(cfg);
 
 function reloadAll(): { accounts: number; keys: number } {
   const nextCfg = loadConfig();
   const parsedAccounts = loadAccounts(nextCfg);
   router.reload(nextCfg);
-  const nextAccounts = dispatcher.reloadAccounts(parsedAccounts);
-  loadRuntimeState(nextCfg, nextAccounts);
+  const nextAccounts = dispatcher.reloadAccounts(parsedAccounts, nextCfg);
+  stateStore.load(nextAccounts);
+  cfg = nextCfg;
   accounts = nextAccounts;
   const keyCount = keystore.reload(nextCfg);
   log('info', `reloaded config: accounts=${accounts.length} keys=${keyCount}`);
@@ -67,7 +69,7 @@ function startConfigWatchers(): FSWatcher[] {
   return watchers;
 }
 
-function cors(res: any): void {
+function cors(res: ServerResponse): void {
   res.setHeader('access-control-allow-origin', '*');
   res.setHeader('access-control-allow-headers', 'authorization, content-type, x-api-key, x-goog-api-key, anthropic-version, x-session-id, x-request-id');
   res.setHeader('access-control-expose-headers', 'x-mapped-model, retry-after');
@@ -82,67 +84,59 @@ function clientError(protocol: string, err: any): { status: number; body: any } 
   return { status, body: { error: { message, type: 'relay_error', code: status } } };
 }
 
+type SseEncoder = { start(): string; onChunk(chunk: any): string[]; finish(chunks: any[]): string };
+
+function makeSseFrontend(
+  protocol: 'responses' | 'openai' | 'claude',
+  model: string,
+  reqId: string,
+  stream: boolean,
+  sse: SseEncoder | null,
+  finalize: (chunks: any[]) => any,
+  errProto: 'openai' | 'claude',
+  streamError: (res: ServerResponse, err: any) => void,
+): Frontend {
+  return {
+    protocol, stream, model, reqId,
+    begin(res) { res.writeHead(200, sseHeaders()); res.write(sse!.start()); },
+    emit(res, chunk) { for (const s of sse!.onChunk(chunk)) res.write(s); },
+    finish(res, chunks) { res.write(sse!.finish(chunks)); res.end(); },
+    finalize,
+    errorBody: (e) => clientError(errProto, e),
+    streamError,
+  };
+}
+
 function makeFrontend(protocol: Frontend['protocol'], body: any, model: string, stream: boolean): Frontend {
-  const reqId = protocol === 'claude' ? `msg_${deterministicId(`${now()}|${Math.random()}`).slice(0, 24)}`
-    : protocol === 'responses' ? `resp_${deterministicId(`${now()}|${Math.random()}`).slice(0, 24)}`
-    : `chatcmpl-${deterministicId(`${now()}|${Math.random()}`).slice(0, 24)}`;
+  const suffix = deterministicId(`${now()}|${Math.random()}`).slice(0, 24);
+  const reqId = protocol === 'claude' ? `msg_${suffix}` : protocol === 'responses' ? `resp_${suffix}` : `chatcmpl-${suffix}`;
   const created = Math.floor(now() / 1000);
+  const writeEventErr = (errProto: 'openai' | 'claude') => (res: ServerResponse, e: any) => {
+    res.write(`event: error\ndata: ${stableStringify(clientError(errProto, e).body)}\n\n`);
+    res.end();
+  };
 
   if (protocol === 'responses') {
-    const sse = stream ? new ResponsesSSE({ model, id: reqId, created, includeUsage: true }) : null;
-    return {
-      protocol, stream, model, reqId,
-      begin(res) { res.writeHead(200, sseHeaders()); res.write(sse!.start()); },
-      emit(res, chunk) { for (const s of sse!.onChunk(chunk)) res.write(s); },
-      finish(res, chunks) { res.write(sse!.finish(chunks)); res.end(); },
-      finalize(chunks) { return responsesNonStream(chunks, { model, id: reqId, created, includeUsage: true }); },
-      errorBody: (e) => clientError('openai', e),
-      streamError(res, e) {
-        res.write(`event: error\ndata: ${stableStringify(clientError('openai', e).body)}\n\n`);
-        res.end();
-      },
-    };
+    const ctx = { model, id: reqId, created, includeUsage: true };
+    return makeSseFrontend(protocol, model, reqId, stream, stream ? new ResponsesSSE(ctx) : null, (c) => responsesNonStream(c, ctx), 'openai', writeEventErr('openai'));
   }
-
   if (protocol === 'openai') {
     const sse = stream ? new OpenAISSE({ model, id: reqId, created, includeUsage: body?.stream_options?.include_usage === true }) : null;
-    return {
-      protocol, stream, model, reqId,
-      begin(res) { res.writeHead(200, sseHeaders()); res.write(sse!.start()); },
-      emit(res, chunk) { for (const s of sse!.onChunk(chunk)) res.write(s); },
-      finish(res, chunks) { res.write(sse!.finish(chunks)); res.end(); },
-      finalize(chunks) { return openaiNonStream(chunks, { model, id: reqId, created, includeUsage: true }, body); },
-      errorBody: (e) => clientError('openai', e),
-      streamError(res, e) {
-        const b = clientError('openai', e).body;
-        res.write(`data: ${stableStringify({ error: b.error })}\n\ndata: [DONE]\n\n`);
-        res.end();
-      },
-    };
+    return makeSseFrontend(protocol, model, reqId, stream, sse, (c) => openaiNonStream(c, { model, id: reqId, created, includeUsage: true }, body), 'openai', (res, e) => {
+      res.write(`data: ${stableStringify({ error: clientError('openai', e).body.error })}\n\ndata: [DONE]\n\n`);
+      res.end();
+    });
   }
-
   if (protocol === 'claude') {
     const sse = stream ? new ClaudeSSE({ model, id: reqId, stopSequences: body?.stop_sequences }) : null;
-    return {
-      protocol, stream, model, reqId,
-      begin(res) { res.writeHead(200, sseHeaders()); res.write(sse!.start()); },
-      emit(res, chunk) { for (const s of sse!.onChunk(chunk)) res.write(s); },
-      finish(res, chunks) { res.write(sse!.finish(chunks)); res.end(); },
-      finalize(chunks) { return claudeNonStream(chunks, { model, id: reqId }); },
-      errorBody: (e) => clientError('claude', e),
-      streamError(res, e) {
-        res.write(`event: error\ndata: ${stableStringify(clientError('claude', e).body)}\n\n`);
-        res.end();
-      },
-    };
+    return makeSseFrontend(protocol, model, reqId, stream, sse, (c) => claudeNonStream(c, { model, id: reqId }), 'claude', writeEventErr('claude'));
   }
-
   if (protocol === 'gemini' || protocol === 'raw') {
     return {
       protocol, stream, model, reqId,
       begin(res) { res.writeHead(200, sseHeaders()); },
       emit(res, chunk) { res.write(geminiStreamChunk(chunk)); },
-      finish(_res, _chunks) { _res.end(); },
+      finish(res) { res.end(); },
       finalize(chunks) { return protocol === 'raw' ? (chunks.length === 1 ? chunks[0] : chunks) : geminiNonStream(chunks); },
       errorBody: (e) => clientError('gemini', e),
       streamError(res, e) { res.write(`data: ${stableStringify(clientError('gemini', e).body)}\n\n`); res.end(); },
@@ -155,13 +149,13 @@ function sseHeaders(): Record<string, string> {
   return { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache, no-transform', 'connection': 'keep-alive', 'x-accel-buffering': 'no' };
 }
 
-function sendDenial(res: any, denial: { status: number; message: string; retryAfterMs?: number }): void {
+function sendDenial(res: ServerResponse, denial: Denial): void {
   const extra = denial.retryAfterMs ? { 'retry-after': String(Math.max(1, Math.ceil(denial.retryAfterMs / 1000))) } : {};
   sendJson(res, denial.status, { error: { message: denial.message } }, extra);
 }
 
 /** Charge a finished request to its key, and always release the concurrency slot. */
-async function withUsage(apiKey: any, run: () => Promise<{ prompt: number; completion: number }>): Promise<void> {
+async function withUsage(apiKey: ApiKey, run: () => Promise<{ prompt: number; completion: number }>): Promise<void> {
   try {
     const usage = await run();
     keystore.leave(apiKey, usage.prompt + usage.completion);
@@ -171,8 +165,39 @@ async function withUsage(apiKey: any, run: () => Promise<{ prompt: number; compl
   }
 }
 
-async function route(req: any, res: any): Promise<void> {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+type ProtocolDispatch = {
+  protocol: Exclude<Frontend['protocol'], 'raw'>;
+  rawModel: string | undefined;
+  body: any;
+  convert: (enableThinking: boolean) => { request: any; stream: boolean };
+  resolveMedia?: boolean;
+  sessionHint?: string;
+  apiKey: ApiKey;
+  req: IncomingMessage;
+  res: ServerResponse;
+  signal: AbortSignal;
+};
+
+async function dispatchProtocol(opts: ProtocolDispatch): Promise<void> {
+  const mapped = router.map(opts.rawModel);
+  if (!mapped) { sendJson(opts.res, 400, { error: { message: `unknown model ${opts.rawModel}` } }); return; }
+  const enableThinking = router.isThinking(mapped) || router.isThinking(String(opts.rawModel || ''));
+  const { request, stream } = opts.convert(enableThinking);
+  const denial = keystore.enter(opts.apiKey);
+  if (denial) { sendDenial(opts.res, denial); return; }
+  const frontend = makeFrontend(opts.protocol, opts.body, mapped, stream);
+  const sessionHeader = String(opts.req.headers['x-session-id'] || opts.sessionHint || '');
+  await withUsage(opts.apiKey, async () => {
+    if (opts.resolveMedia) await resolveRemoteMedia(request);
+    return dispatcher.handle({
+      frontend, request, fallbackModels: router.fallbacksFor(mapped),
+      sessionHeader, res: opts.res, signal: opts.signal,
+    });
+  });
+}
+
+async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const path = url.pathname;
   const method = req.method || 'GET';
   cors(res);
@@ -245,27 +270,21 @@ async function route(req: any, res: any): Promise<void> {
 
   // ---- OpenAI Responses ----
   if (path === '/v1/responses' || path === '/responses') {
-    const mapped = router.map(body.model);
-    if (!mapped) { sendJson(res, 400, { error: { message: `unknown model ${body.model}` } }); return; }
-    const { request, stream } = responsesToGemini(body, { enableThinking: router.isThinking(mapped) || router.isThinking(String(body.model || '')) });
-    const denial = keystore.enter(apiKey);
-    if (denial) { sendDenial(res, denial); return; }
-    await resolveRemoteMedia(request);
-    const frontend = makeFrontend('responses', body, mapped, stream);
-    await withUsage(apiKey, () => dispatcher.handle({ frontend, request, fallbackModels: router.fallbacksFor(mapped), sessionHeader: String(req.headers['x-session-id'] || body.user || ''), res, signal: ac.signal }));
+    await dispatchProtocol({
+      protocol: 'responses', rawModel: body.model, body, resolveMedia: true, sessionHint: body.user,
+      convert: (enableThinking) => responsesToGemini(body, { enableThinking }),
+      apiKey, req, res, signal: ac.signal,
+    });
     return;
   }
 
-  // ---- OpenAI ----
+  // ---- OpenAI Chat ----
   if (path === '/v1/chat/completions' || path === '/chat/completions') {
-    const mapped = router.map(body.model);
-    if (!mapped) { sendJson(res, 400, { error: { message: `unknown model ${body.model}` } }); return; }
-    const { request, stream } = openaiToGemini(body, { enableThinking: router.isThinking(mapped) || router.isThinking(String(body.model || '')) });
-    const denial = keystore.enter(apiKey);
-    if (denial) { sendDenial(res, denial); return; }
-    await resolveRemoteMedia(request);
-    const frontend = makeFrontend('openai', body, mapped, stream);
-    await withUsage(apiKey, () => dispatcher.handle({ frontend, request, fallbackModels: router.fallbacksFor(mapped), sessionHeader: String(req.headers['x-session-id'] || body.user || ''), res, signal: ac.signal }));
+    await dispatchProtocol({
+      protocol: 'openai', rawModel: body.model, body, resolveMedia: true, sessionHint: body.user,
+      convert: (enableThinking) => openaiToGemini(body, { enableThinking }),
+      apiKey, req, res, signal: ac.signal,
+    });
     return;
   }
 
@@ -275,14 +294,11 @@ async function route(req: any, res: any): Promise<void> {
     return;
   }
   if (path === '/v1/messages' || path === '/messages') {
-    const mapped = router.map(body.model);
-    if (!mapped) { sendJson(res, 400, { error: { message: `unknown model ${body.model}` } }); return; }
-    const { request, stream } = claudeToGemini(body, { enableThinking: router.isThinking(mapped) || router.isThinking(String(body.model || '')) });
-    const denial = keystore.enter(apiKey);
-    if (denial) { sendDenial(res, denial); return; }
-    await resolveRemoteMedia(request);
-    const frontend = makeFrontend('claude', body, mapped, stream);
-    await withUsage(apiKey, () => dispatcher.handle({ frontend, request, fallbackModels: router.fallbacksFor(mapped), sessionHeader: String(req.headers['x-session-id'] || body.metadata?.user_id || ''), res, signal: ac.signal }));
+    await dispatchProtocol({
+      protocol: 'claude', rawModel: body.model, body, resolveMedia: true, sessionHint: body.metadata?.user_id,
+      convert: (enableThinking) => claudeToGemini(body, { enableThinking }),
+      apiKey, req, res, signal: ac.signal,
+    });
     return;
   }
 
@@ -290,15 +306,18 @@ async function route(req: any, res: any): Promise<void> {
   const gm = path.match(/^\/v1beta\/models\/([^:]+):([A-Za-z]+)$/) || path.match(/^\/models\/([^:]+):([A-Za-z]+)$/);
   if (gm) {
     const action = gm[2];
-    const mapped = router.map(decodeURIComponent(gm[1]));
-    if (!mapped) { sendJson(res, 400, { error: { message: `unknown model ${gm[1]}` } }); return; }
-    if (action === 'countTokens') { sendJson(res, 200, countTokens(body)); return; }
+    const rawModel = decodeURIComponent(gm[1]);
+    if (action === 'countTokens') {
+      if (!router.map(rawModel)) { sendJson(res, 400, { error: { message: `unknown model ${gm[1]}` } }); return; }
+      sendJson(res, 200, countTokens(body));
+      return;
+    }
     const stream = action === 'streamGenerateContent' || url.searchParams.get('alt') === 'sse';
-    const { request } = geminiRequest(body);
-    const denial = keystore.enter(apiKey);
-    if (denial) { sendDenial(res, denial); return; }
-    const frontend = makeFrontend('gemini', body, mapped, stream);
-    await withUsage(apiKey, () => dispatcher.handle({ frontend, request, fallbackModels: router.fallbacksFor(mapped), sessionHeader: String(req.headers['x-session-id'] || ''), res, signal: ac.signal }));
+    await dispatchProtocol({
+      protocol: 'gemini', rawModel, body,
+      convert: () => ({ request: geminiRequest(body).request, stream }),
+      apiKey, req, res, signal: ac.signal,
+    });
     return;
   }
 
@@ -330,7 +349,7 @@ const watchers = startConfigWatchers();
 const shutdown = () => {
   for (const w of watchers) try { w.close(); } catch { /* ignore */ }
   keystore.flush();
-  flushRuntimeState(cfg, accounts);
+  stateStore.flush(accounts);
   server.close(() => process.exit(0));
 };
 

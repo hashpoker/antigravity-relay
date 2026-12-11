@@ -1,6 +1,6 @@
 import {
   copyGeminiFields, mergeConsecutiveContents, mediaToGeminiPart, geminiPartToOpenAI, textOfParts, thoughtOfParts,
-  functionCallsOf, usageSum, finishReasonOf, modelOf, mapFinishToOpenAI, mergeChunks,
+  functionCallsOf, mergeUsage, usageSum, finishReasonOf, modelOf, mapFinishToOpenAI, mergeChunks, type UsageTotals,
 } from './core.ts';
 import { deterministicId, stableStringify } from '../util.ts';
 
@@ -182,6 +182,8 @@ export class OpenAISSE {
   private hasTool = false;
   private started = false;
   private finished = false;
+  private usage: UsageTotals = { prompt: 0, completion: 0, cached: 0, total: 0 };
+  private finishReason?: string;
   private ctx: OaiCtx;
   constructor(ctx: OaiCtx) { this.ctx = ctx; }
 
@@ -197,6 +199,8 @@ export class OpenAISSE {
   start(): string { this.started = true; return this.line({ role: 'assistant', content: '' }); }
 
   onChunk(chunk: any): string[] {
+    mergeUsage(this.usage, chunk);
+    if (!this.finishReason) this.finishReason = finishReasonOf(chunk);
     const out: string[] = [];
     const parts = chunk?.candidates?.[0]?.content?.parts || [];
     const text = textOfParts(parts);
@@ -214,14 +218,15 @@ export class OpenAISSE {
     return out;
   }
 
-  finish(chunks: any[], explicitReason?: string): string {
+  finish(chunks: any[] = [], explicitReason?: string): string {
     if (this.finished) return '';
     this.finished = true;
-    const u = usageSum(chunks);
+    const u = chunks.length ? usageSum(chunks) : { ...this.usage, total: this.usage.total || this.usage.prompt + this.usage.completion };
     const usage = this.ctx.includeUsage
       ? { prompt_tokens: u.prompt, completion_tokens: u.completion, total_tokens: u.total, ...(u.cached ? { prompt_tokens_details: { cached_tokens: u.cached } } : {}) }
       : undefined;
-    const reason = explicitReason || mapFinishToOpenAI(finishReasonOf(chunks.find((c) => finishReasonOf(c)) || {}), this.hasTool);
+    const rawReason = chunks.length ? finishReasonOf(chunks.find((c) => finishReasonOf(c)) || {}) : this.finishReason;
+    const reason = explicitReason || mapFinishToOpenAI(rawReason, this.hasTool);
     return this.line({}, reason, usage) + 'data: [DONE]\n\n';
   }
 }

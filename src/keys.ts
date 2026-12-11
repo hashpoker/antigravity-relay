@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { ROOT, log, now, sha256Hex } from './util.ts';
+import type { IncomingMessage } from 'node:http';
+import { ROOT, log, now, sha256Hex, type Config } from './util.ts';
 
 export type ApiKey = {
   key: string;
@@ -60,7 +61,7 @@ export class KeyStore {
   private saving = false;
   private dirty = false;
 
-  constructor(cfg: any) {
+  constructor(cfg: Pick<Config, 'apiKeys' | 'usageFile'>) {
     this.keys = ((Array.isArray(cfg.apiKeys) ? cfg.apiKeys : []) as any[])
       .map(normalizeKey)
       .filter((k): k is ApiKey => !!k);
@@ -69,7 +70,7 @@ export class KeyStore {
   }
 
   /** Replace active keys in place while preserving usage and rate-limit state. */
-  reload(cfg: any): number {
+  reload(cfg: Pick<Config, 'apiKeys'>): number {
     this.keys = ((Array.isArray(cfg.apiKeys) ? cfg.apiKeys : []) as any[])
       .map(normalizeKey)
       .filter((k): k is ApiKey => !!k);
@@ -80,7 +81,7 @@ export class KeyStore {
     return sha256Hex(key.key).slice(0, 16);
   }
 
-  authenticate(req: any): ApiKey | null {
+  authenticate(req: Pick<IncomingMessage, 'headers' | 'url'>): ApiKey | null {
     if (!this.keys.length) return ANONYMOUS;
     const auth = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
     let queryKey = '';
@@ -159,7 +160,7 @@ export class KeyStore {
   private load(): void {
     if (!existsSync(this.file)) return;
     try {
-      const raw = JSON.parse(readFileSync(this.file, 'utf8'));
+      const raw: Record<string, any> = JSON.parse(readFileSync(this.file, 'utf8'));
       for (const [id, v] of Object.entries(raw || {})) {
         if (!v || typeof v !== 'object') continue;
         this.states.set(id, {

@@ -1,12 +1,12 @@
 import type { ServerResponse } from 'node:http';
-import { ensureAccessToken, ensureProjectId, refreshMetadata, coolDown, persistTokens, scheduleStateSave } from './accounts.ts';
+import { ensureAccessToken, ensureProjectId, refreshMetadata, coolDown, persistTokens, RuntimeStateStore } from './accounts.ts';
 import type { Account } from './accounts.ts';
 import { Scheduler } from './selector.ts';
 import {
   callUpstream, computePrefixKey, computeSessionKey, computeRequestId,
   upstreamEvents, parseUpstream, classify, isSSEHeaders, usageOf,
 } from './upstream.ts';
-import { deterministicId, jitter, log, now, sleep, sendJson, stableStringify } from './util.ts';
+import { deterministicId, jitter, log, now, sleep, sendJson, stableStringify, type Config } from './util.ts';
 
 export type Frontend = {
   protocol: 'openai' | 'responses' | 'claude' | 'gemini' | 'raw';
@@ -45,16 +45,25 @@ export class Dispatcher {
   private metadataTimer?: NodeJS.Timeout;
   private accounts: Account[];
   private scheduler: Scheduler;
-  private cfg: any;
+  private cfg: Config;
   private startedAt: number;
   private onModels?: (ids: string[]) => void;
+  private stateStore: RuntimeStateStore;
 
-  constructor(accounts: Account[], scheduler: Scheduler, cfg: any, startedAt = now(), onModels?: (ids: string[]) => void) {
+  constructor(
+    accounts: Account[],
+    scheduler: Scheduler,
+    cfg: Config,
+    startedAt = now(),
+    onModels?: (ids: string[]) => void,
+    stateStore = new RuntimeStateStore(cfg),
+  ) {
     this.accounts = accounts;
     this.scheduler = scheduler;
     this.cfg = cfg;
     this.startedAt = startedAt;
     this.onModels = onModels;
+    this.stateStore = stateStore;
     if (cfg.cache?.quotaRefreshMs > 0 && accounts.length) {
       this.metadataTimer = setInterval(() => { void this.refreshAllMetadata(); }, cfg.cache.quotaRefreshMs);
       this.metadataTimer.unref?.();
@@ -62,7 +71,12 @@ export class Dispatcher {
     }
   }
 
-  reloadAccounts(next: Account[]): Account[] {
+  reloadAccounts(next: Account[], nextCfg?: Config): Account[] {
+    if (nextCfg) {
+      this.cfg = nextCfg;
+      this.scheduler.setConfig(nextCfg);
+      this.stateStore.reload(nextCfg);
+    }
     const prevById = new Map(this.accounts.map((a) => [a.id, a]));
     const merged = next.map((a) => {
       const old = prevById.get(a.id);
@@ -130,7 +144,8 @@ export class Dispatcher {
 
     const run = () => this.runAttempts({ ...input, requestJson: input.rawEnvelope ? undefined : requestJson }, sessionKey, prefixKey, requestId, model);
     if (this.cfg.scheduler?.serializeSameSession !== false) {
-      return this.scheduler.withSessionLock(sessionKey, run);
+      try { return await this.scheduler.withSessionLock(sessionKey, run, input.signal); }
+      catch (e: any) { if (input.signal?.aborted && e?.name === 'AbortError') return { prompt: 0, completion: 0 }; throw e; }
     } else return run();
   }
 
@@ -181,7 +196,7 @@ export class Dispatcher {
           let token = await ensureAccessToken(account, this.cfg, false);
           const hadProject = !!account.project_id;
           await ensureProjectId(account, this.cfg, token);
-          if (!hadProject && account.project_id) scheduleStateSave(this.cfg, this.accounts);
+          if (!hadProject && account.project_id) this.stateStore.scheduleSave(this.accounts);
 
           let response = await callUpstream({
             account, cfg: this.cfg, token, model, request, sessionKey, prefixKey, requestId,
@@ -215,9 +230,11 @@ export class Dispatcher {
           const isSSE = isSSEHeaders(response);
           const parsed = parseUpstream(upstreamEvents(response, this.cfg, input.signal), isSSE);
 
+          // Only buffer chunks when non-stream or Responses SSE (response.completed needs the full payload).
+          const keepChunks = !frontend.stream || frontend.protocol === 'responses';
           for await (const chunk of parsed) {
             if (chunk === undefined || chunk === null) continue;
-            chunks.push(chunk);
+            if (keepChunks) chunks.push(chunk);
             const usage = usageOf(chunk);
             if (usage.prompt > requestUsage.prompt) requestUsage.prompt = usage.prompt;
             if (usage.completion > requestUsage.completion) requestUsage.completion = usage.completion;
@@ -304,7 +321,7 @@ export class Dispatcher {
     account.lastFailWindow[key] = t;
     if (reason !== 'capacity') this.scheduler.noteFailure(account);
     coolDown(account, kind, this.cfg, model, reason, retryAfterMs);
-    scheduleStateSave(this.cfg, this.accounts);
+    this.stateStore.scheduleSave(this.accounts);
   }
 
   metrics(): any {

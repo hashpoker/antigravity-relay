@@ -6,7 +6,10 @@
  *
  *   npm run e2e
  */
+import { describe, test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
 import http from 'node:http';
+import { writeFileSync } from 'node:fs';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { resolve } from 'node:path';
 import { ROOT } from '../src/util.ts';
@@ -17,8 +20,8 @@ const BASE = `http://127.0.0.1:${RELAY_PORT}`;
 
 type Seen = { url: string; auth: string; ua: string; body: any; raw: string };
 const seen: Seen[] = [];
-let force429 = new Set<string>();
-let force401Once = new Set<string>();
+const force429 = new Set<string>();
+const force401Once = new Set<string>();
 let tokenSeq = 0;
 
 const chunk1 = (text = 'MOCK-OK') => ({ candidates: [{ content: { role: 'model', parts: [{ text }] } }] });
@@ -93,18 +96,15 @@ const mock = http.createServer(async (req, res) => {
   res.writeHead(404); res.end('{}');
 });
 
-let pass = 0, fail = 0;
-const ok = (name: string, cond: any, detail = '') => {
-  if (cond) { pass++; console.log(`  PASS  ${name}`); }
-  else { fail++; console.log(`  FAIL  ${name} ${detail}`); }
-};
-
-async function post(path: string, body: any, headers: any = {}): Promise<{ status: number; text: string; headers: any }> {
+async function post(path: string, body: any, headers: Record<string, string> = {}): Promise<{ status: number; text: string; headers: Headers }> {
   const r = await fetch(`${BASE}${path}`, {
-    method: 'POST', headers: { 'content-type': 'application/json', ...('authorization' in headers || 'x-api-key' in headers ? {} : { 'x-api-key': 'k-admin' }), ...headers }, body: JSON.stringify(body),
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...('authorization' in headers || 'x-api-key' in headers ? {} : { 'x-api-key': 'k-admin' }), ...headers },
+    body: JSON.stringify(body),
   });
   return { status: r.status, text: await r.text(), headers: r.headers };
 }
+
 const parseJson = (s: string) => { try { return JSON.parse(s); } catch { return null; } };
 
 async function waitReady(): Promise<boolean> {
@@ -115,89 +115,126 @@ async function waitReady(): Promise<boolean> {
   return false;
 }
 
-async function main(): Promise<void> {
-  const { writeFileSync } = await import('node:fs');
-  writeFileSync('/tmp/agy-e2e-usage.json', '{}');
-  writeFileSync('/tmp/agy-e2e-state.json', '{}');
-  await new Promise<void>((r) => mock.listen(MOCK_PORT, '127.0.0.1', r));
-  const child: ChildProcess = spawn(process.execPath, [
-    '--experimental-strip-types', '--no-warnings', resolve(ROOT, 'src/server.ts'),
-  ], {
-    cwd: ROOT,
-    env: {
-      ...process.env,
-      AGY_CONFIG: resolve(ROOT, 'config/mock.json'),
-      AGY_ACCOUNTS_JSON: JSON.stringify([
-        { id: 'e2e-a', refresh_token: 'AAA', enabled: true, weight: 1 },
-        { id: 'e2e-b', refresh_token: 'BBB', enabled: true, weight: 1 },
-      ]),
-      AGY_UPSTREAM_PROXY: '',
-      AGY_USAGE_FILE: '/tmp/agy-e2e-usage.json',
-      AGY_STATE_FILE: '/tmp/agy-e2e-state.json',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
+describe('e2e relay against mock upstream', () => {
+  let child: ChildProcess;
+
+  before(async () => {
+    writeFileSync('/tmp/agy-e2e-usage.json', '{}');
+    writeFileSync('/tmp/agy-e2e-state.json', '{}');
+    await new Promise<void>((r) => mock.listen(MOCK_PORT, '127.0.0.1', r));
+    child = spawn(process.execPath, [
+      '--experimental-strip-types', '--no-warnings', resolve(ROOT, 'src/server.ts'),
+    ], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        AGY_CONFIG: resolve(ROOT, 'config/mock.json'),
+        AGY_ACCOUNTS_JSON: JSON.stringify([
+          { id: 'e2e-a', refresh_token: 'AAA', enabled: true, weight: 1 },
+          { id: 'e2e-b', refresh_token: 'BBB', enabled: true, weight: 1 },
+        ]),
+        AGY_UPSTREAM_PROXY: '',
+        AGY_USAGE_FILE: '/tmp/agy-e2e-usage.json',
+        AGY_STATE_FILE: '/tmp/agy-e2e-state.json',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let serverLog = '';
+    child.stdout?.on('data', (d) => { serverLog += d.toString(); });
+    child.stderr?.on('data', (d) => { serverLog += d.toString(); });
+    assert.ok(await waitReady(), `relay did not start:\n${serverLog}`);
   });
-  let serverLog = '';
-  child.stdout?.on('data', (d) => { serverLog += d.toString(); });
-  child.stderr?.on('data', (d) => { serverLog += d.toString(); });
 
-  try {
-    if (!await waitReady()) { console.error('relay did not start:\n' + serverLog); process.exit(1); }
-    console.log(`\n[e2e] relay up on ${BASE}\n`);
+  after(async () => {
+    child?.kill('SIGTERM');
+    await new Promise<void>((r) => mock.close(() => r()));
+  });
 
-    const health = parseJson((await (await fetch(`${BASE}/health`)).text()));
-    ok('health reports 2 accounts', health?.accounts === 2);
-    const models = parseJson((await (await fetch(`${BASE}/v1/models`, { headers: { 'x-api-key': 'k-admin' } })).text()));
-    ok('GET /v1/models returns a list', Array.isArray(models?.data) && models.data.length > 0);
+  test('health and models endpoints', async () => {
+    const health = parseJson(await (await fetch(`${BASE}/health`)).text());
+    assert.equal(health?.accounts, 2);
+    const models = parseJson(await (await fetch(`${BASE}/v1/models`, { headers: { 'x-api-key': 'k-admin' } })).text());
+    assert.ok(Array.isArray(models?.data) && models.data.length > 0);
+  });
 
-    // --- OpenAI non-stream + model mapping ---
+  test('OpenAI chat non-stream + model mapping + fingerprint headers', async () => {
     seen.length = 0;
     const oai = await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'hello' }] });
     const oaiJson = parseJson(oai.text);
-    ok('openai non-stream status 200', oai.status === 200, oai.text.slice(0, 200));
-    ok('openai text + usage', oaiJson?.choices?.[0]?.message?.content === 'MOCK-OK' && oaiJson?.usage?.prompt_tokens === 100);
-    ok('cached tokens surfaced', oaiJson?.usage?.prompt_tokens_details?.cached_tokens === 60);
-    ok('model alias mapped upstream', seen[0]?.body?.model === 'gemini-3-flash');
-    ok('x-mapped-model diagnostic header present', oai.headers.get('x-mapped-model') === 'gemini-3-flash');
-    ok('fingerprint headers present', seen[0]?.ua?.startsWith('antigravity/') && seen[0]?.auth?.startsWith('Bearer tok-'));
+    assert.equal(oai.status, 200, oai.text.slice(0, 200));
+    assert.equal(oaiJson?.choices?.[0]?.message?.content, 'MOCK-OK');
+    assert.equal(oaiJson?.usage?.prompt_tokens, 100);
+    assert.equal(oaiJson?.usage?.prompt_tokens_details?.cached_tokens, 60);
+    assert.equal(seen[0]?.body?.model, 'gemini-3-flash');
+    assert.equal(oai.headers.get('x-mapped-model'), 'gemini-3-flash');
+    assert.ok(seen[0]?.ua?.startsWith('antigravity/'));
+    assert.ok(seen[0]?.auth?.startsWith('Bearer tok-'));
+  });
 
-    // --- OpenAI stream ---
+  test('OpenAI chat SSE stream includes usage and [DONE]', async () => {
     const oaiStream = await post('/v1/chat/completions', { model: 'gpt-4o', stream: true, stream_options: { include_usage: true }, messages: [{ role: 'user', content: 'stream' }] });
-    ok('openai SSE complete', oaiStream.status === 200 && oaiStream.text.includes('MOCK-OK') && oaiStream.text.includes('[DONE]') && oaiStream.text.includes('"role":"assistant"'));
+    assert.equal(oaiStream.status, 200);
+    assert.ok(oaiStream.text.includes('MOCK-OK'));
+    assert.ok(oaiStream.text.includes('[DONE]'));
+    assert.ok(oaiStream.text.includes('"role":"assistant"'));
+    assert.ok(oaiStream.text.includes('"cached_tokens":60'));
+  });
 
-    // --- OpenAI Responses API (non-stream + stream) ---
+  test('OpenAI Responses API non-stream and SSE', async () => {
     const resp = await post('/v1/responses', { model: 'gpt-4o', input: 'hello responses' });
     const respJson = parseJson(resp.text);
-    ok('responses non-stream status 200 + output_text', resp.status === 200 && respJson?.object === 'response' && respJson?.output_text === 'MOCK-OK' && respJson?.usage?.input_tokens === 100);
-    const respStream = await post('/v1/responses', { model: 'gpt-4o', stream: true, input: 'stream responses' });
-    ok('responses SSE complete', respStream.status === 200 && respStream.text.includes('event: response.created') && respStream.text.includes('event: response.completed'));
+    assert.equal(resp.status, 200);
+    assert.equal(respJson?.object, 'response');
+    assert.equal(respJson?.output_text, 'MOCK-OK');
+    assert.equal(respJson?.usage?.input_tokens, 100);
 
-    // --- Claude non-stream + stream ---
+    const respStream = await post('/v1/responses', { model: 'gpt-4o', stream: true, input: 'stream responses' });
+    assert.equal(respStream.status, 200);
+    assert.ok(respStream.text.includes('event: response.created'));
+    assert.ok(respStream.text.includes('event: response.completed'));
+  });
+
+  test('Claude Messages non-stream and SSE', async () => {
     const cl = await post('/v1/messages', { model: 'claude-sonnet-4-5', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] });
     const clJson = parseJson(cl.text);
-    ok('claude non-stream content blocks', cl.status === 200 && clJson?.content?.[0]?.text === 'MOCK-OK' && clJson?.type === 'message');
-    const clStream = await post('/v1/messages', { model: 'claude-sonnet-4-5', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hi' }] });
-    ok('claude SSE events', clStream.text.includes('event: message_start') && clStream.text.includes('event: message_stop'));
+    assert.equal(cl.status, 200);
+    assert.equal(clJson?.content?.[0]?.text, 'MOCK-OK');
+    assert.equal(clJson?.type, 'message');
 
-    // --- tool call + thinking signature ---
+    const clStream = await post('/v1/messages', { model: 'claude-sonnet-4-5', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hi' }] });
+    assert.ok(clStream.text.includes('event: message_start'));
+    assert.ok(clStream.text.includes('"input_tokens":100'));
+    assert.ok(clStream.text.includes('event: message_stop'));
+  });
+
+  test('tool call encoding for Claude and OpenAI', async () => {
     const tool = await post('/v1/messages', { model: 'claude-sonnet-4-5', max_tokens: 100, messages: [{ role: 'user', content: 'FORCE_TOOL' }] });
     const toolJson = parseJson(tool.text);
-    ok('tool_use block encoded', toolJson?.content?.some((c: any) => c.type === 'tool_use' && c.name === 'lookup'));
+    assert.ok(toolJson?.content?.some((c: any) => c.type === 'tool_use' && c.name === 'lookup'));
+
     const oaiTool = await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'FORCE_TOOL' }] });
     const oaiToolJson = parseJson(oaiTool.text);
-    ok('openai tool_calls finish_reason is tool_calls', oaiTool.status === 200 && oaiToolJson?.choices?.[0]?.finish_reason === 'tool_calls');
+    assert.equal(oaiTool.status, 200);
+    assert.equal(oaiToolJson?.choices?.[0]?.finish_reason, 'tool_calls');
+  });
 
-    // --- 400 non-retryable returns 400 (not hang / not 502) ---
+  test('upstream 400 propagated without retry', async () => {
     seen.length = 0;
     const bad400 = await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'FORCE_400' }] });
-    ok('upstream 400 propagated without hang or retry', bad400.status === 400 && seen.length === 1, `status=${bad400.status} attempts=${seen.length}`);
+    assert.equal(bad400.status, 400);
+    assert.equal(seen.length, 1);
+  });
 
-    // --- 401 refreshes same account token before switching ---
+  test('401 refreshes same account token and recovers', async () => {
     seen.length = 0;
     const recovered401 = await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'FORCE_401' }] });
-    ok('401 refreshed same account token and recovered', recovered401.status === 200 && seen.length === 2 && seen[0].auth !== seen[1].auth && seen[0].auth.split('-')[1] === seen[1].auth.split('-')[1], `auths=${seen.map((s) => s.auth).join(' / ')}`);
+    assert.equal(recovered401.status, 200);
+    assert.equal(seen.length, 2);
+    assert.notEqual(seen[0].auth, seen[1].auth);
+    assert.equal(seen[0].auth.split('-')[1], seen[1].auth.split('-')[1]);
+  });
 
-    // --- Gemini native: literal passthrough ---
+  test('Gemini native literal passthrough and ?key= query auth', async () => {
     seen.length = 0;
     const gemBody = {
       contents: [{ role: 'user', parts: [{ text: 'native' }] }],
@@ -208,71 +245,82 @@ async function main(): Promise<void> {
     };
     const gem = await post('/v1beta/models/gemini-2.5-pro:generateContent', gemBody);
     const gemJson = parseJson(gem.text);
-    ok('gemini native response', gem.status === 200 && gemJson?.candidates?.[0]?.content?.parts?.[0]?.text === 'MOCK-OK');
+    assert.equal(gem.status, 200);
+    assert.equal(gemJson?.candidates?.[0]?.content?.parts?.[0]?.text, 'MOCK-OK');
+
     const gemQueryAuth = await fetch(`${BASE}/v1beta/models/gemini-2.5-pro:generateContent?key=k-admin`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'qauth' }] }] }),
     });
-    ok('gemini ?key= query auth accepted', gemQueryAuth.status === 200);
-    const upstreamReq = seen[0]?.body?.request;
-    ok('native request byte-equivalent (no stripping)',
-      upstreamReq?.generationConfig?.maxOutputTokens === 777
-      && upstreamReq?.safetySettings?.[0]?.threshold === 'BLOCK_NONE'
-      && upstreamReq?.tools?.[0]?.functionDeclarations?.[0]?.parametersJsonSchema?.$schema === 'keep-me'
-      && upstreamReq?.vendorExtra?.untouched === true
-      && upstreamReq?.generationConfig?.thinkingConfig?.includeThoughts === true);
+    assert.equal(gemQueryAuth.status, 200);
 
-    // --- raw envelope passthrough ---
+    const upstreamReq = seen[0]?.body?.request;
+    assert.equal(upstreamReq?.generationConfig?.maxOutputTokens, 777);
+    assert.equal(upstreamReq?.safetySettings?.[0]?.threshold, 'BLOCK_NONE');
+    assert.equal(upstreamReq?.tools?.[0]?.functionDeclarations?.[0]?.parametersJsonSchema?.$schema, 'keep-me');
+    assert.equal(upstreamReq?.vendorExtra?.untouched, true);
+    assert.equal(upstreamReq?.generationConfig?.thinkingConfig?.includeThoughts, true);
+  });
+
+  test('raw envelope passthrough', async () => {
     seen.length = 0;
     const rawEnv = { model: 'gemini-2.5-pro', requestType: 'agent', userAgent: 'antigravity', requestId: 'client-supplied', request: { contents: [{ role: 'user', parts: [{ text: 'raw' }] }], customTopLevel: 1 } };
     const raw = await post('/raw/streamGenerateContent', rawEnv);
-    ok('raw endpoint status 200', raw.status === 200);
-    ok('raw envelope forwarded unchanged', seen[0]?.body?.requestId === 'client-supplied' && seen[0]?.body?.request?.customTopLevel === 1);
+    assert.equal(raw.status, 200);
+    assert.equal(seen[0]?.body?.requestId, 'client-supplied');
+    assert.equal(seen[0]?.body?.request?.customTopLevel, 1);
+  });
 
-    // --- error-triggered account switch with identical retry bytes ---
+  test('429 switches account and reuses identical request bytes', async () => {
     seen.length = 0;
     const recovered = await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'FORCE_429' }] });
     const recJson = parseJson(recovered.text);
-    ok('429 recovered by switching account', recovered.status === 200 && recJson?.choices?.[0]?.message?.content === 'RECOVERED');
-    ok('retry used a different account', seen.length >= 2 && seen[0].auth !== seen[1].auth, `auth=${seen.map((s) => s.auth).join(' / ')}`);
-    ok('retry reused identical request bytes', seen.length >= 2 && seen[0].raw === seen[1].raw && seen[0].body.requestId === seen[1].body.requestId);
+    assert.equal(recovered.status, 200);
+    assert.equal(recJson?.choices?.[0]?.message?.content, 'RECOVERED');
+    assert.ok(seen.length >= 2);
+    assert.notEqual(seen[0].auth, seen[1].auth);
+    assert.equal(seen[0].raw, seen[1].raw);
+    assert.equal(seen[0].body.requestId, seen[1].body.requestId);
+  });
 
-    // --- session affinity ---
+  test('same session sticks to one account', async () => {
     seen.length = 0;
     const stickyHeaders = { 'x-session-id': 'e2e-session-1' };
     await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'same-prefix' }] }, stickyHeaders);
     await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'same-prefix' }, { role: 'assistant', content: 'MOCK-OK' }, { role: 'user', content: 'follow up' }] }, stickyHeaders);
-    ok('same session sticks to one account', seen.length === 2 && seen[0].auth === seen[1].auth, `${seen[0]?.auth} vs ${seen[1]?.auth}`);
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].auth, seen[1].auth);
+  });
 
-    const unauthMetrics = await fetch(`${BASE}/metrics`);
-    ok('metrics requires auth when keys configured', unauthMetrics.status === 401);
-    const nonAdminMetrics = await fetch(`${BASE}/metrics`, { headers: { 'x-api-key': 'k-limited' } });
-    ok('metrics rejects non-admin key with 403', nonAdminMetrics.status === 403);
-    const nonAdminReload = await post('/reload', {}, { 'x-api-key': 'k-limited' });
-    ok('reload rejects non-admin key with 403', nonAdminReload.status === 403);
+  test('admin endpoints auth, reload, and metrics stats', async () => {
+    assert.equal((await fetch(`${BASE}/metrics`)).status, 401);
+    assert.equal((await fetch(`${BASE}/metrics`, { headers: { 'x-api-key': 'k-limited' } })).status, 403);
+    assert.equal((await post('/reload', {}, { 'x-api-key': 'k-limited' })).status, 403);
+
     const adminReload = await post('/reload', {}, { 'x-api-key': 'k-admin' });
-    ok('reload succeeds for admin key', adminReload.status === 200 && parseJson(adminReload.text)?.accounts === 2);
-    const metrics = parseJson((await (await fetch(`${BASE}/metrics`, { headers: { 'x-api-key': 'k-admin' } })).text()));
-    ok('metrics expose cache + switch stats', metrics?.cache?.upstreamCachedTokens > 0 && metrics?.accountSwitches >= 1 && metrics?.retries !== undefined, JSON.stringify(metrics?.cache || {}));
+    assert.equal(adminReload.status, 200);
+    assert.equal(parseJson(adminReload.text)?.accounts, 2);
 
-    // --- per-key auth / limits / usage ---
-    seen.length = 0;
-    const noKey = await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'x' }] }, { authorization: '' });
-    ok('no key -> 401 when keys configured', noKey.status === 401);
-    const badKey = await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'x' }] }, { authorization: 'Bearer wrong' });
-    ok('wrong key -> 401', badKey.status === 401);
+    const metrics = parseJson(await (await fetch(`${BASE}/metrics`, { headers: { 'x-api-key': 'k-admin' } })).text());
+    assert.ok(metrics?.cache?.upstreamCachedTokens > 0);
+    assert.ok(metrics?.accountSwitches >= 1);
+    assert.notEqual(metrics?.retries, undefined);
+  });
+
+  test('per-key auth, RPM limit with Retry-After, and usage accounting', async () => {
+    assert.equal((await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'x' }] }, { authorization: '' })).status, 401);
+    assert.equal((await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'x' }] }, { authorization: 'Bearer wrong' })).status, 401);
+
     const good = await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'limited' }] }, { 'x-api-key': 'k-limited' });
-    ok('key accepted via x-api-key', good.status === 200 && parseJson(good.text)?.choices?.[0]?.message?.content === 'MOCK-OK');
-    const second = await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'limited' }] }, { 'x-api-key': 'k-limited' });
-    ok('rpm=1 -> second request in the same minute is 429 with Retry-After', second.status === 429 && Number(second.headers.get('retry-after')) >= 1, `status=${second.status} retry-after=${second.headers.get('retry-after')}`);
-    const keyMetrics = parseJson((await (await fetch(`${BASE}/metrics`, { headers: { 'x-api-key': 'k-admin' } })).text()));
-    const limited = keyMetrics?.keys?.find((k: any) => k.name === 'limited');
-    ok('usage charged to the right key', limited?.tokens === 105 && limited?.requests === 1, JSON.stringify(limited));
-  } finally {
-    child.kill('SIGTERM');
-    await new Promise<void>((r) => mock.close(() => r()));
-  }
-  console.log(`\n==== e2e: ${pass} passed, ${fail} failed ====`);
-  if (fail) process.exit(1);
-}
+    assert.equal(good.status, 200);
+    assert.equal(parseJson(good.text)?.choices?.[0]?.message?.content, 'MOCK-OK');
 
-main().catch((e) => { console.error(e); process.exit(1); });
+    const second = await post('/v1/chat/completions', { model: 'gpt-4o', messages: [{ role: 'user', content: 'limited' }] }, { 'x-api-key': 'k-limited' });
+    assert.equal(second.status, 429);
+    assert.ok(Number(second.headers.get('retry-after')) >= 1);
+
+    const keyMetrics = parseJson(await (await fetch(`${BASE}/metrics`, { headers: { 'x-api-key': 'k-admin' } })).text());
+    const limited = keyMetrics?.keys?.find((k: any) => k.name === 'limited');
+    assert.equal(limited?.tokens, 105);
+    assert.equal(limited?.requests, 1);
+  });
+});

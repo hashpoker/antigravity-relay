@@ -1,10 +1,10 @@
-import { sseEvents, deterministicId, log, now, stableStringify } from './util.ts';
+import { sseEvents, deterministicId, log, now, stableStringify, type Config } from './util.ts';
 import { netRequest, type NetResponse } from './net.ts';
 import type { Account } from './accounts.ts';
 
 export type UpstreamCall = {
   account: Account;
-  cfg: any;
+  cfg: Config;
   token: string;
   model: string;
   /** Gemini GenerateContentRequest, passed through byte-for-byte except optional sessionId. */
@@ -77,7 +77,7 @@ export function classify(status: number, raw: string, err?: any, beforeOutput = 
 }
 
 /** Headers mirror what the desktop client sends. Nothing random per request. */
-export function fingerprintHeaders(a: Account, cfg: any, token: string, stream: boolean): Record<string, string> {
+export function fingerprintHeaders(a: Account, cfg: Config, token: string, stream: boolean): Record<string, string> {
   return {
     'content-type': 'application/json',
     'authorization': `Bearer ${token}`,
@@ -164,7 +164,7 @@ export async function callUpstream(call: UpstreamCall): Promise<NetResponse> {
  *  Timers are always cleared on the success path so they cannot destroy a live stream later. */
 export async function* upstreamEvents(
   res: NetResponse,
-  cfg: any,
+  cfg: Config,
   signal?: AbortSignal,
 ): AsyncGenerator<Uint8Array> {
   const first = cfg.upstream?.firstByteTimeoutMs ?? 180000;
@@ -234,19 +234,19 @@ export function usageOf(chunk: any): { prompt: number; completion: number; cache
   };
 }
 
-export function computePrefixKey(request: any, model: string, cfg: any): string {
+export function computePrefixKey(request: any, model: string, cfg: Config): string {
   const n = cfg.cache?.prefixMessages ?? 2;
   const contents = Array.isArray(request?.contents) ? request.contents.slice(0, Math.max(1, n)) : [];
   return deterministicId(stableStringify({ model, systemInstruction: request?.systemInstruction ?? null, prefix: contents }));
 }
 
-export function computeSessionKey(request: any, model: string, cfg: any, headerKey?: string): string {
+export function computeSessionKey(request: any, model: string, cfg: Config, headerKey?: string): string {
   if (headerKey) return deterministicId(String(headerKey));
   if (request?.sessionId) return deterministicId(String(request.sessionId));
   return computePrefixKey(request, model, cfg);
 }
 
-export function computeRequestId(sessionKey: string, requestJson: string, model: string, cfg: any): string {
+export function computeRequestId(sessionKey: string, requestJson: string, model: string, cfg: Config): string {
   if (!cfg.fingerprint?.reuseRequestIdOnRetry) return `agent-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   return deterministicId(`${sessionKey}|${model}|${requestJson}`, 'agent-');
 }
